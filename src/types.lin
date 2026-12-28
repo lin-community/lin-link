@@ -1,0 +1,137 @@
+//! Shared error types, portable concurrency lock, and overflow-safe big-endian helpers for `lin-link`.
+
+/// Structured error categories for `lin-link`.
+pub enum LinkErrorKind {
+	InvalidInput
+	InvalidFrame
+	LimitExceeded
+	Crypto
+	AuthFailed
+	ReplayDetected
+	FecError
+	StunError
+	StreamClosed
+	BufferFull
+}
+
+def LinkErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidInput => "invalid_input"
+			.InvalidFrame => "invalid_frame"
+			.LimitExceeded => "limit_exceeded"
+			.Crypto => "crypto"
+			.AuthFailed => "auth_failed"
+			.ReplayDetected => "replay_detected"
+			.FecError => "fec_error"
+			.StunError => "stun_error"
+			.StreamClosed => "stream_closed"
+			.BufferFull => "buffer_full"
+		}
+	}
+}
+
+/// Structured error returned across all `lin-link` subsystems.
+pub struct LinkError {
+	pub kind: LinkErrorKind
+	pub message: String
+}
+
+def LinkError {
+	pub fun New(kind: LinkErrorKind, message: String) -> LinkError {
+		LinkError{ kind: kind; message: message }
+	}
+}
+
+def LinkError: ToString {
+	pub fun ToString(self) -> String {
+		"lin-link: " + self.kind.ToString() + ": " + self.message
+	}
+}
+
+/// Reads a big-endian `U16` at `off`. Caller must ensure `off >= 0 && data.Len() - off >= 2`.
+@NoGC
+pub fun ReadU16BE(data: Slice[U8], off: I64) -> U16 {
+	(((data[off] as U32) << 8u32) | (data[off + 1] as U32)) as U16
+}
+
+/// Reads a big-endian `U32` at `off`. Caller must ensure `off >= 0 && data.Len() - off >= 4`.
+@NoGC
+pub fun ReadU32BE(data: Slice[U8], off: I64) -> U32 {
+	((data[off] as U32) << 24u32) | ((data[off + 1] as U32) << 16u32) |
+		((data[off + 2] as U32) << 8u32) | (data[off + 3] as U32)
+}
+
+/// Reads a big-endian `U64` at `off`. Caller must ensure `off >= 0 && data.Len() - off >= 8`.
+@NoGC
+pub fun ReadU64BE(data: Slice[U8], off: I64) -> U64 {
+	let hi = ReadU32BE(data, off) as U64
+	let lo = ReadU32BE(data, off + 4) as U64
+	(hi << 32u64) | lo
+}
+
+/// Appends a big-endian `U16` to `dst`.
+pub fun AppendU16BE(dst: List[U8], v: U16) {
+	dst.Push(((v >> 8u16) & 0xFFu16) as U8)
+	dst.Push((v & 0xFFu16) as U8)
+}
+
+/// Appends a big-endian `U32` to `dst`.
+pub fun AppendU32BE(dst: List[U8], v: U32) {
+	dst.Push(((v >> 24u32) & 0xFFu32) as U8)
+	dst.Push(((v >> 16u32) & 0xFFu32) as U8)
+	dst.Push(((v >> 8u32) & 0xFFu32) as U8)
+	dst.Push((v & 0xFFu32) as U8)
+}
+
+/// Appends a big-endian `U64` to `dst`.
+pub fun AppendU64BE(dst: List[U8], v: U64) {
+	AppendU32BE(dst, ((v >> 32u64) & 0xFFFFFFFFu64) as U32)
+	AppendU32BE(dst, (v & 0xFFFFFFFFu64) as U32)
+}
+
+/// Writes a big-endian `U16` into `dst` at `off`. Caller ensures `dst.Len() - off >= 2`.
+pub fun WriteU16BE(dst: List[U8], off: I64, v: U16) {
+	dst[off] = ((v >> 8u16) & 0xFFu16) as U8
+	dst[off + 1] = (v & 0xFFu16) as U8
+}
+
+@When(BuildTarget.HAS_THREADS)
+struct LinkLock {
+	ch: Channel[Bool]
+}
+
+@When(BuildTarget.HAS_THREADS)
+def LinkLock {
+	fun New() -> LinkLock {
+		let ch: Channel[Bool] = Channel[Bool].New(1)
+		_ = ch.TrySend(true)
+		LinkLock{ ch: ch }
+	}
+
+	fun Lock(self) {
+		let ch = self.ch
+		_ = <-ch
+	}
+
+	fun Unlock(self) {
+		let ch = self.ch
+		_ = ch.TrySend(true)
+	}
+}
+
+@When(!BuildTarget.HAS_THREADS)
+struct LinkLock {
+	dummy: Bool
+}
+
+@When(!BuildTarget.HAS_THREADS)
+def LinkLock {
+	fun New() -> LinkLock {
+		LinkLock{ dummy: false }
+	}
+
+	fun Lock(self) {}
+
+	fun Unlock(self) {}
+}

@@ -1,0 +1,340 @@
+//! End-to-end session cryptography (`X25519` + `HKDF-SHA256` + `AES-256-GCM`) and
+//! `@NoGC` 64-bit sliding anti-replay window (`ReplayWindow`).
+//!
+//! Security invariants:
+//! - X25519 rejects all-zero / low-order shared secrets in constant time.
+//! - Each direction receives distinct 256-bit AES-GCM keys and 4-byte nonce prefixes.
+//! - Nonce is strictly monotonic `[noncePrefix:4][seq:8 BE]` (never reused).
+//! - The entire 16-byte `FrameHeader` is authenticated as AES-256-GCM AAD.
+//! - Replay check runs prior to decryption; window advances ONLY after AEAD tag verification.
+//! - Sensitive key material supports explicit `Zeroize()`.
+
+import std.crypto
+import std.rand
+
+const KEY_DERIVE_INFO: String = "lin-link-v1-aead-keys"
+
+/// `@NoGC` 64-bit sliding anti-replay window (`0 allocs/op`).
+pub struct ReplayWindow {
+	maxSeq: U64
+	bitmap: U64
+	initialized: Bool
+}
+
+def ReplayWindow {
+	/// Creates an empty replay window.
+	@NoGC
+	pub fun New() -> ReplayWindow {
+		ReplayWindow{ maxSeq: 0u64; bitmap: 0u64; initialized: false }
+	}
+
+	/// Returns `true` if `seq` is fresh (not a duplicate and not older than the 64-slot window)
+	/// without mutating window state. Call before AEAD decryption.
+	@NoGC
+	pub fun Check(self, seq: U64) -> Bool {
+		if !self.initialized {
+			return true
+		}
+		if seq > self.maxSeq {
+			return true
+		}
+		let diff = self.maxSeq - seq
+		if diff >= 64u64 {
+			return false
+		}
+		let mask = 1u64 << diff
+		(self.bitmap & mask) == 0u64
+	}
+
+	/// Atomically validates and records `seq` in the window. Call ONLY after AEAD authentication succeeds.
+	@NoGC
+	pub fun Accept(var self, seq: U64) -> Bool {
+		if !self.initialized {
+			self.maxSeq = seq
+			self.bitmap = 1u64
+			self.initialized = true
+			return true
+		}
+		if seq > self.maxSeq {
+			let shift = seq - self.maxSeq
+			if shift >= 64u64 {
+				self.bitmap = 1u64
+			} else {
+				self.bitmap = (self.bitmap << shift) | 1u64
+			}
+			self.maxSeq = seq
+			return true
+		}
+		let diff = self.maxSeq - seq
+		if diff >= 64u64 {
+			return false
+		}
+		let mask = 1u64 << diff
+		if (self.bitmap & mask) != 0u64 {
+			return false
+		}
+		self.bitmap = self.bitmap | mask
+		true
+	}
+
+	/// Returns the highest accepted sequence number (`0` when uninitialized).
+	@NoGC
+	pub fun MaxSeq(self) -> U64 {
+		self.maxSeq
+	}
+}
+
+/// X25519 static or ephemeral key pair.
+pub struct KeyPair {
+	pub secret: Array[U8, 32]
+	pub public: Array[U8, 32]
+}
+
+def KeyPair {
+	/// Derives an X25519 key pair deterministically from a 32-byte secret seed.
+	pub fun FromSeed(seed: Array[U8, 32]) -> KeyPair {
+		let pubKey = crypto.X25519Basepoint(seed)
+		KeyPair{ secret: seed; public: pubKey }
+	}
+
+	/// Generates a fresh random X25519 key pair using OS CSPRNG (`std.rand`).
+	pub fun Generate() -> KeyPair ! LinkError {
+		let raw = match rand.Bytes(32) {
+			.Ok(b) => b
+			.Err(e) => return .Err(LinkError.New(.Crypto, "csprng failed: " + e.ToString()))
+		}
+		var seed: Array[U8, 32] = Array.Zero()
+		var i: I64 = 0
+		for i < 32 {
+			seed[i] = raw[i]
+			i += 1
+		}
+		crypto.Zeroize(raw.AsSlice())
+		.Ok(KeyPair.FromSeed(seed))
+	}
+
+	/// Wipes the private secret scalar in place.
+	pub fun Zeroize(var self) {
+		crypto.Zeroize(self.secret.AsSlice())
+	}
+}
+
+/// Bidirectional AES-256-GCM session key material derived from X25519 + HKDF-SHA256.
+pub struct SessionKeys {
+	pub txKey: Array[U8, 32]
+	pub rxKey: Array[U8, 32]
+	pub txNoncePrefix: Array[U8, 4]
+	pub rxNoncePrefix: Array[U8, 4]
+}
+
+def SessionKeys {
+	/// Wipes all session keys and nonce prefixes in place.
+	pub fun Zeroize(var self) {
+		crypto.Zeroize(self.txKey.AsSlice())
+		crypto.Zeroize(self.rxKey.AsSlice())
+		crypto.Zeroize(self.txNoncePrefix.AsSlice())
+		crypto.Zeroize(self.rxNoncePrefix.AsSlice())
+	}
+}
+
+@NoGC
+fun IsAllZero32(buf: Slice[U8]) -> Bool {
+	var acc: U8 = 0u8
+	var i: I64 = 0
+	for i < 32 && i < buf.Len() {
+		acc = acc | buf[i]
+		i += 1
+	}
+	acc == 0u8
+}
+
+/// Performs X25519 ECDH (rejecting low-order / all-zero points) and derives directional
+/// AES-256-GCM keys and 4-byte nonce prefixes via HKDF-SHA256.
+pub fun DeriveSessionKeys(
+	localSecret: Array[U8, 32],
+	remotePublic: Array[U8, 32],
+	isInitiator: Bool,
+	salt: Slice[U8],
+) -> SessionKeys ! LinkError {
+	if IsAllZero32(remotePublic.AsSlice()) {
+		return .Err(LinkError.New(.Crypto, "rejecting all-zero remote X25519 public key"))
+	}
+	let shared = match crypto.X25519(localSecret, remotePublic) {
+		.Ok(s) => s
+		.Err(e) => return .Err(LinkError.New(.Crypto, "X25519 failed: " + e.ToString()))
+	}
+	if IsAllZero32(shared.AsSlice()) {
+		crypto.Zeroize(shared.AsSlice())
+		return .Err(LinkError.New(.Crypto, "rejecting low-order X25519 shared secret"))
+	}
+	let prk = crypto.HkdfExtractSha256(salt, shared.AsSlice())
+	crypto.Zeroize(shared.AsSlice())
+
+	let okm = match crypto.HkdfExpandSha256(prk.AsSlice(), KEY_DERIVE_INFO.Bytes(), 72) {
+		.Ok(b) => b
+		.Err(e) => {
+			crypto.Zeroize(prk.AsSlice())
+			return .Err(LinkError.New(.Crypto, "HKDF-Expand failed: " + e.ToString()))
+		}
+	}
+	crypto.Zeroize(prk.AsSlice())
+
+	var kInit: Array[U8, 32] = Array.Zero()
+	var kResp: Array[U8, 32] = Array.Zero()
+	var pInit: Array[U8, 4] = Array.Zero()
+	var pResp: Array[U8, 4] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		kInit[i] = okm[i]
+		kResp[i] = okm[32 + i]
+		i += 1
+	}
+	i = 0
+	for i < 4 {
+		pInit[i] = okm[64 + i]
+		pResp[i] = okm[68 + i]
+		i += 1
+	}
+	crypto.Zeroize(okm.AsSlice())
+
+	if isInitiator {
+		.Ok(SessionKeys{
+			txKey: kInit
+			rxKey: kResp
+			txNoncePrefix: pInit
+			rxNoncePrefix: pResp
+		})
+	} else {
+		.Ok(SessionKeys{
+			txKey: kResp
+			rxKey: kInit
+			txNoncePrefix: pResp
+			rxNoncePrefix: pInit
+		})
+	}
+}
+
+@NoGC
+fun BuildNonce(prefix: Array[U8, 4], seq: U64) -> Array[U8, 12] {
+	var nonce: Array[U8, 12] = Array.Zero()
+	nonce[0] = prefix[0]
+	nonce[1] = prefix[1]
+	nonce[2] = prefix[2]
+	nonce[3] = prefix[3]
+	nonce[4] = ((seq >> 56u64) & 0xFFu64) as U8
+	nonce[5] = ((seq >> 48u64) & 0xFFu64) as U8
+	nonce[6] = ((seq >> 40u64) & 0xFFu64) as U8
+	nonce[7] = ((seq >> 32u64) & 0xFFu64) as U8
+	nonce[8] = ((seq >> 24u64) & 0xFFu64) as U8
+	nonce[9] = ((seq >> 16u64) & 0xFFu64) as U8
+	nonce[10] = ((seq >> 8u64) & 0xFFu64) as U8
+	nonce[11] = (seq & 0xFFu64) as U8
+	nonce
+}
+
+/// Stateful AES-256-GCM frame sealer/opener with monotonic sequence nonces and 64-bit ReplayWindow.
+pub struct LinkCipher {
+	txCipher: crypto.AesGcm
+	rxCipher: crypto.AesGcm
+	txNoncePrefix: Array[U8, 4]
+	rxNoncePrefix: Array[U8, 4]
+	txSeq: U64
+	rxWindow: ReplayWindow
+	closed: Bool
+}
+
+def LinkCipher {
+	/// Initializes a `LinkCipher` from derived directional `SessionKeys`.
+	pub fun New(keys: SessionKeys) -> LinkCipher ! LinkError {
+		let tx = match crypto.AesGcm.New256(keys.txKey.AsSlice()) {
+			.Ok(c) => c
+			.Err(e) => return .Err(LinkError.New(.Crypto, "init tx AES-256-GCM failed: " + e.ToString()))
+		}
+		let rx = match crypto.AesGcm.New256(keys.rxKey.AsSlice()) {
+			.Ok(c) => c
+			.Err(e) => return .Err(LinkError.New(.Crypto, "init rx AES-256-GCM failed: " + e.ToString()))
+		}
+		.Ok(LinkCipher{
+			txCipher: tx
+			rxCipher: rx
+			txNoncePrefix: keys.txNoncePrefix
+			rxNoncePrefix: keys.rxNoncePrefix
+			txSeq: 1u64
+			rxWindow: ReplayWindow.New()
+			closed: false
+		})
+	}
+
+	/// Seals `plaintext` with a monotonic sequence number and authenticates the full 16-byte
+	/// `FrameHeader` as AAD, appending `[header:16][ciphertext:N][tag:16]` into `dst`.
+	/// Returns the assigned sequence number.
+	pub fun SealFrameInto(var self, dst: List[U8], hdrTemplate: FrameHeader, plaintext: Slice[U8]) -> U64 ! LinkError {
+		if self.closed {
+			return .Err(LinkError.New(.Crypto, "LinkCipher has been zeroized/closed"))
+		}
+		let n = plaintext.Len()
+		if n > MAX_FRAME_PAYLOAD {
+			return .Err(LinkError.New(.LimitExceeded, "plaintext exceeds MAX_FRAME_PAYLOAD"))
+		}
+		if self.txSeq >= 0xFFFFFFFFu64 {
+			return .Err(LinkError.New(.Crypto, "session sequence space exhausted; rekey required"))
+		}
+		let seq = self.txSeq
+		var hdr = hdrTemplate
+		hdr.version = FRAME_VERSION
+		hdr.seq = seq as U32
+		hdr.payloadLen = n as U16
+
+		let startLen = dst.Len()
+		dst.Reserve(FRAME_HEADER_LEN + n + AEAD_TAG_LEN)
+		try EncodeFrameHeaderInto(dst, hdr)
+		let nonce = BuildNonce(self.txNoncePrefix, seq)
+		let aad = dst.AsSlice()[startLen..startLen + FRAME_HEADER_LEN]
+		match self.txCipher.SealInto(dst, nonce.AsSlice(), plaintext, aad) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(LinkError.New(.Crypto, "AES-256-GCM seal failed: " + e.ToString()))
+		}
+		self.txSeq = seq + 1u64
+		.Ok(seq)
+	}
+
+	/// Verifies header bounds, anti-replay window, and AES-256-GCM tag over `[header:16]` AAD +
+	/// ciphertext BEFORE appending decrypted plaintext into `dstPlaintext`.
+	pub fun OpenFrameInto(var self, wire: Slice[U8], dstPlaintext: List[U8]) -> FrameHeader ! LinkError {
+		if self.closed {
+			return .Err(LinkError.New(.Crypto, "LinkCipher has been zeroized/closed"))
+		}
+		if wire.Len() < FRAME_HEADER_LEN + AEAD_TAG_LEN {
+			return .Err(LinkError.New(.InvalidFrame, "encrypted frame shorter than header + tag"))
+		}
+		let hdr = try DecodeFrameHeader(wire)
+		let bodyAndTagLen = wire.Len() - FRAME_HEADER_LEN
+		let expectedBodyAndTag = hdr.payloadLen as I64 + AEAD_TAG_LEN
+		if bodyAndTagLen != expectedBodyAndTag {
+			return .Err(LinkError.New(.InvalidFrame, "encrypted frame length mismatch"))
+		}
+		let seq64 = hdr.seq as U64
+		if !self.rxWindow.Check(seq64) {
+			return .Err(LinkError.New(.ReplayDetected, "replayed or out-of-window sequence number"))
+		}
+		let nonce = BuildNonce(self.rxNoncePrefix, seq64)
+		let aad = wire[0..FRAME_HEADER_LEN]
+		let ctAndTag = wire[FRAME_HEADER_LEN..wire.Len()]
+		match self.rxCipher.OpenInto(dstPlaintext, nonce.AsSlice(), ctAndTag, aad) {
+			.Ok(_) => {}
+			.Err(_) => return .Err(LinkError.New(.AuthFailed, "AES-256-GCM authentication failed"))
+		}
+		// Commit sequence to replay window ONLY after AEAD authentication succeeded.
+		_ = self.rxWindow.Accept(seq64)
+		.Ok(hdr)
+	}
+
+	/// Explicitly wipes both AES-256-GCM key schedules and nonce prefixes and closes the cipher.
+	pub fun Zeroize(var self) {
+		self.txCipher.Zeroize()
+		self.rxCipher.Zeroize()
+		crypto.Zeroize(self.txNoncePrefix.AsSlice())
+		crypto.Zeroize(self.rxNoncePrefix.AsSlice())
+		self.closed = true
+	}
+}

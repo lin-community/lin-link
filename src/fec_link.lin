@@ -1,0 +1,363 @@
+//! Adaptive RS / XOR Forward Error Correction (FEC) engine built on `lin-community/erasure`
+//! plus a deterministic weak-network channel simulator (`LossyChannelSim`) for reproducible
+//! 15%–25% loss, burst loss, out-of-order, and duplicate packet testing.
+
+import erasure
+
+/// Configuration for adaptive packet-group FEC encoding and bounded receiver buffering.
+pub struct FecConfig {
+	pub dataShards: I64 = 10
+	pub parityShards: I64 = 4
+	pub maxActiveGroups: I64 = 64
+}
+
+def FecConfig {
+	pub fun Default() -> FecConfig {
+		FecConfig{}
+	}
+
+	pub fun Validate(self) -> Unit ! LinkError {
+		if self.dataShards < 1 || self.dataShards > 32 {
+			return .Err(LinkError.New(.InvalidInput, "FecConfig.dataShards must be in [1, 32]"))
+		}
+		if self.parityShards < 1 || self.parityShards > 16 {
+			return .Err(LinkError.New(.InvalidInput, "FecConfig.parityShards must be in [1, 16]"))
+		}
+		if self.dataShards + self.parityShards > 255 {
+			return .Err(LinkError.New(.InvalidInput, "FecConfig total shards exceeds 255"))
+		}
+		if self.maxActiveGroups < 1 || self.maxActiveGroups > 1024 {
+			return .Err(LinkError.New(.InvalidInput, "FecConfig.maxActiveGroups out of range"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Encoded FEC shard ready for framing/encryption.
+pub struct FecPacket {
+	pub groupId: U16
+	pub index: U8
+	pub totalData: U8
+	pub totalParity: U8
+	pub wire: List[U8]
+}
+
+/// Adaptive FEC group encoder delegating `parityShards == 1` to `erasure.XorFecEncode`
+/// and `parityShards >= 2` to SIMD Cauchy RS `erasure.RsPacketFecEncode`.
+pub struct FecSender {
+	config: FecConfig
+	nextGroupId: U16
+}
+
+def FecSender {
+	pub fun New(config: FecConfig) -> FecSender ! LinkError {
+		try config.Validate()
+		.Ok(FecSender{ config: config; nextGroupId: 1u16 })
+	}
+
+	/// Dynamically adjusts FEC parity shard count (e.g. driven by AIMD loss estimation).
+	pub fun SetParityShards(var self, parity: I64) -> Unit ! LinkError {
+		var next = self.config
+		next.parityShards = parity
+		try next.Validate()
+		self.config = next
+		.Ok(.())
+	}
+
+	pub fun ParityShards(self) -> I64 {
+		self.config.parityShards
+	}
+
+	/// Encodes a batch of `dataShards` variable-length payloads into `dataShards + parityShards`
+	/// FEC packets tagged with a monotonic `groupId`.
+	pub fun EncodeGroup(var self, payloads: Slice[Slice[U8]]) -> List[FecPacket] ! LinkError {
+		let k = payloads.Len()
+		if k < 1 || k > 32 {
+			return .Err(LinkError.New(.InvalidInput, "FEC group payload count must be in [1, 32]"))
+		}
+		let gid = self.nextGroupId
+		self.nextGroupId = if gid == 0xFFFFu16 { 1u16 } else { gid + 1u16 }
+		let p = self.config.parityShards
+		let rawPkts = if p == 1 {
+			match erasure.XorFecEncode(gid, payloads) {
+				.Ok(list) => list
+				.Err(e) => return .Err(LinkError.New(.FecError, e.ToString()))
+			}
+		} else {
+			match erasure.RsPacketFecEncode(gid, payloads, p) {
+				.Ok(list) => list
+				.Err(e) => return .Err(LinkError.New(.FecError, e.ToString()))
+			}
+		}
+		let out = List[FecPacket].WithCapacity(rawPkts.Len())
+		var i: I64 = 0
+		for i < rawPkts.Len() {
+			out.Push(FecPacket{
+				groupId: gid
+				index: i as U8
+				totalData: k as U8
+				totalParity: p as U8
+				wire: rawPkts[i]
+			})
+			i += 1
+		}
+		.Ok(out)
+	}
+}
+
+struct FecGroupSlot {
+	groupId: U16
+	totalData: I64
+	totalParity: I64
+	isRs: Bool
+	seenMask: List[Bool]
+	packets: List[List[U8]]
+	arrivalOrder: I64
+}
+
+/// Bounded-memory adaptive FEC receiver handling out-of-order packets, duplicates, and
+/// 15%–25%+ packet loss via `erasure.XorFecRecover` / `erasure.RsPacketFecRecover`.
+pub struct FecReceiver {
+	maxActiveGroups: I64
+	groups: Map[I64, FecGroupSlot]
+	completed: Map[I64, Bool]
+	completedOrder: List[I64]
+	arrivalCounter: I64
+	recoveredGroups: I64
+	duplicatesDropped: I64
+}
+
+def FecReceiver {
+	pub fun New(maxActiveGroups: I64) -> FecReceiver ! LinkError {
+		if maxActiveGroups < 1 || maxActiveGroups > 1024 {
+			return .Err(LinkError.New(.InvalidInput, "maxActiveGroups out of range [1, 1024]"))
+		}
+		.Ok(FecReceiver{
+			maxActiveGroups: maxActiveGroups
+			groups: [:]
+			completed: [:]
+			completedOrder: []
+			arrivalCounter: 0
+			recoveredGroups: 0
+			duplicatesDropped: 0
+		})
+	}
+
+	fun EvictOldestGroup(var self) {
+		var oldestKey: I64 = -1
+		var oldestSeq: I64 = 0x7FFFFFFFFFFFFFFF
+		for k in self.groups.Keys() {
+			match self.groups.Get(k) {
+				.Some(slot) => {
+					if slot.arrivalOrder < oldestSeq {
+						oldestSeq = slot.arrivalOrder
+						oldestKey = k
+					}
+				}
+				.None => {}
+			}
+		}
+		if oldestKey >= 0 {
+			_ = self.groups.Delete(oldestKey)
+		}
+	}
+
+	fun MarkCompleted(var self, gidKey: I64) {
+		self.completed.Set(gidKey, true)
+		self.completedOrder.Push(gidKey)
+		// Keep completed-group deduplication ring bounded to 4 * maxActiveGroups.
+		let cap = self.maxActiveGroups * 4
+		if self.completedOrder.Len() > cap {
+			let victim = self.completedOrder[0]
+			_ = self.completed.Delete(victim)
+			let next = List[I64].WithCapacity(self.completedOrder.Len() - 1)
+			var i: I64 = 1
+			for i < self.completedOrder.Len() {
+				next.Push(self.completedOrder[i])
+				i += 1
+			}
+			self.completedOrder = next
+		}
+	}
+
+	/// Feeds one received FEC packet. Returns `.Ok(.Some(recoveredPayloads))` as soon as
+	/// enough unique shards arrive for its group, or `.Ok(.None)` while waiting / on duplicates.
+	pub fun PushPacket(var self, pkt: Slice[U8]) -> ?List[List[U8]] ! LinkError {
+		let hdr = match erasure.DecodeFecHeader(pkt) {
+			.Ok(h) => h
+			.Err(e) => return .Err(LinkError.New(.FecError, e.ToString()))
+		}
+		let gidKey = hdr.groupId as I64
+		if self.completed.Has(gidKey) {
+			self.duplicatesDropped += 1
+			return .Ok(.None)
+		}
+		let totalData = hdr.totalData as I64
+		let totalParity = hdr.totalParity as I64
+		let total = totalData + totalParity
+		let idx = hdr.index as I64
+		if totalData < 1 || totalData > 32 || totalParity < 1 || totalParity > 16 || idx >= total {
+			return .Err(LinkError.New(.FecError, "invalid FEC shard parameters"))
+		}
+		let isRs = hdr.magic == erasure.FEC_MAGIC_RS
+
+		let slot = match self.groups.Get(gidKey) {
+			.Some(existing) => {
+				if existing.totalData != totalData || existing.totalParity != totalParity || existing.isRs != isRs {
+					return .Err(LinkError.New(.FecError, "conflicting FEC group metadata"))
+				}
+				existing
+			}
+			.None => {
+				if self.groups.Len() >= self.maxActiveGroups {
+					self.EvictOldestGroup()
+				}
+				self.arrivalCounter += 1
+				let seen = List[Bool].WithCapacity(total)
+				var s: I64 = 0
+				for s < total {
+					seen.Push(false)
+					s += 1
+				}
+				FecGroupSlot{
+					groupId: hdr.groupId
+					totalData: totalData
+					totalParity: totalParity
+					isRs: isRs
+					seenMask: seen
+					packets: List[List[U8]].WithCapacity(totalData)
+					arrivalOrder: self.arrivalCounter
+				}
+			}
+		}
+
+		if slot.seenMask[idx] {
+			self.duplicatesDropped += 1
+			return .Ok(.None)
+		}
+		slot.seenMask[idx] = true
+		let owned = List[U8].WithCapacity(pkt.Len())
+		owned.AppendSlice(pkt)
+		slot.packets.Push(owned)
+
+		if slot.packets.Len() < totalData {
+			self.groups.Set(gidKey, slot)
+			return .Ok(.None)
+		}
+
+		// Ready to reconstruct all `totalData` original packets!
+		let views = List[Slice[U8]].WithCapacity(slot.packets.Len())
+		var i: I64 = 0
+		for i < slot.packets.Len() {
+			views.Push(slot.packets[i].AsSlice())
+			i += 1
+		}
+		let recovered = if isRs {
+			match erasure.RsPacketFecRecover(hdr.groupId, totalData, totalParity, views.AsSlice()) {
+				.Ok(r) => r
+				.Err(e) => return .Err(LinkError.New(.FecError, e.ToString()))
+			}
+		} else {
+			match erasure.XorFecRecover(hdr.groupId, totalData, views.AsSlice()) {
+				.Ok(r) => r
+				.Err(e) => return .Err(LinkError.New(.FecError, e.ToString()))
+			}
+		}
+		_ = self.groups.Delete(gidKey)
+		self.MarkCompleted(gidKey)
+		self.recoveredGroups += 1
+		.Ok(.Some(recovered))
+	}
+
+	pub fun RecoveredGroups(self) -> I64 {
+		self.recoveredGroups
+	}
+
+	pub fun DuplicatesDropped(self) -> I64 {
+		self.duplicatesDropped
+	}
+
+	pub fun ActiveGroupCount(self) -> I64 {
+		self.groups.Len()
+	}
+}
+
+/// Deterministic weak-network channel simulator injecting packet loss, burst drops,
+/// out-of-order shuffling, and duplicate packets (pure xorshift64, zero OS dependencies).
+pub struct LossyChannelSim {
+	state: U64
+	lossPermille: I64
+	reorderPermille: I64
+	dupPermille: I64
+	pub dropped: I64
+	pub reordered: I64
+	pub duplicated: I64
+}
+
+def LossyChannelSim {
+	/// Creates a deterministic simulator (`lossPermille = 150` means 15.0% packet loss).
+	pub fun New(seed: U64, lossPermille: I64, reorderPermille: I64, dupPermille: I64) -> LossyChannelSim {
+		LossyChannelSim{
+			state: if seed == 0u64 {
+				0x9E3779B97F4A7C15u64
+			} else {
+				seed
+			}
+			lossPermille: lossPermille
+			reorderPermille: reorderPermille
+			dupPermille: dupPermille
+			dropped: 0
+			reordered: 0
+			duplicated: 0
+		}
+	}
+
+	fun NextU64(var self) -> U64 {
+		var x = self.state
+		x = x ^ (x << 13u64)
+		x = x ^ (x >> 7u64)
+		x = x ^ (x << 17u64)
+		self.state = x
+		x
+	}
+
+	/// Transforms an outbound batch of packets according to configured loss, reordering, and duplication.
+	/// Guarantees at most `maxDropsPerBatch` drops if `maxDropsPerBatch >= 0` (useful for bounded
+	/// burst-loss verification alongside unconstrained random loss tests).
+	pub fun TransmitBatch(var self, inbound: List[List[U8]], maxDropsPerBatch: I64) -> List[List[U8]] {
+		let delivered = List[List[U8]].WithCapacity(inbound.Len())
+		var dropsThisBatch: I64 = 0
+		var i: I64 = 0
+		for i < inbound.Len() {
+			let rLoss = (self.NextU64() % 1000u64) as I64
+			let canDrop = maxDropsPerBatch < 0 || dropsThisBatch < maxDropsPerBatch
+			if canDrop && rLoss < self.lossPermille {
+				self.dropped += 1
+				dropsThisBatch += 1
+				i += 1
+				continue
+			}
+			delivered.Push(inbound[i])
+			let rDup = (self.NextU64() % 1000u64) as I64
+			if rDup < self.dupPermille {
+				delivered.Push(inbound[i])
+				self.duplicated += 1
+			}
+			i += 1
+		}
+		// Deterministic adjacent/stride reordering pass.
+		i = 1
+		for i < delivered.Len() {
+			let rReo = (self.NextU64() % 1000u64) as I64
+			if rReo < self.reorderPermille {
+				let swapIdx = (self.NextU64() % i as U64) as I64
+				let tmp = delivered[i]
+				delivered[i] = delivered[swapIdx]
+				delivered[swapIdx] = tmp
+				self.reordered += 1
+			}
+			i += 1
+		}
+		delivered
+	}
+}

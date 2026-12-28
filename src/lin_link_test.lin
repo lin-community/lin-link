@@ -1,0 +1,723 @@
+//! Comprehensive unit, adversarial, weak-network simulation, and concurrency tests for `lin-link`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun MakeBytes(len: I64, seed: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(len)
+	var i: I64 = 0
+	for i < len {
+		out.Push((i * 37 + seed * 19 + 5 & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+fun MakeSeed(tag: U8) -> Array[U8, 32] {
+	var s: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		s[i] = i as U8 * 7u8 + tag
+		i += 1
+	}
+	s
+}
+
+fun MakeTxnId(tag: U8) -> Array[U8, 12] {
+	var id: Array[U8, 12] = Array.Zero()
+	var i: I64 = 0
+	for i < 12 {
+		id[i] = tag + i as U8
+		i += 1
+	}
+	id
+}
+
+fun EqBytes(a: Slice[U8], b: Slice[U8]) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@Test
+pub fun TestFrameCodecBoundariesAndRejects(t: ^testing.Test) {
+	let lens: List[I64] = [0, 1, 7, 8, 15, 16, 17, 255, MAX_FRAME_PAYLOAD]
+	var li: I64 = 0
+	for li < lens.Len() {
+		let n = lens[li]
+		let payload = MakeBytes(n, li + 1)
+		let hdr = FrameHeader{
+			version: FRAME_VERSION
+			flags: FLAG_DATA
+			streamId: (li + 10) as U16
+			seq: (li + 100) as U32
+			fecGroup: 7u16
+			fecIdx: 2u8
+			fecData: 10u8
+			fecParity: 4u8
+			payloadLen: n as U16
+		}
+		let wire = List[U8].WithCapacity(FRAME_HEADER_LEN + n)
+		match EncodeFrameHeaderInto(wire, hdr) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		wire.AppendSlice(payload.AsSlice())
+		let view = match DecodeFrameView(wire.AsSlice()) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(view.header.streamId as I64, li + 10)
+		t.Equal(view.header.seq as I64, li + 100)
+		t.Equal(view.header.fecGroup as I64, 7)
+		t.Assert(EqBytes(view.payload, payload.AsSlice()), "payload mismatch for len=" + n.ToString())
+		li += 1
+	}
+
+	// Truncated header (<16B)
+	let shortBuf = MakeBytes(15, 1)
+	match DecodeFrameHeader(shortBuf.AsSlice()) {
+		.Ok(_) => t.Fail("expected InvalidFrame on 15B header")
+		.Err(e) => t.Assert(e.kind == .InvalidFrame, "expected InvalidFrame")
+	}
+
+	// Bad magic
+	let badMagic = MakeBytes(16, 2)
+	badMagic[0] = b'X'
+	match DecodeFrameHeader(badMagic.AsSlice()) {
+		.Ok(_) => t.Fail("expected InvalidFrame on bad magic")
+		.Err(e) => t.Assert(e.kind == .InvalidFrame, "expected InvalidFrame")
+	}
+
+	// Oversized payloadLen (>16384)
+	let overHdr = FrameHeader.Data(1u16, 1u32, (MAX_FRAME_PAYLOAD + 1) as U16)
+	let tmp: List[U8] = []
+	match EncodeFrameHeaderInto(tmp, overHdr) {
+		.Ok(_) => t.Fail("expected LimitExceeded for payloadLen=16385")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "expected LimitExceeded")
+	}
+
+	// Trailing garbage rejected
+	let okHdr = FrameHeader.Data(1u16, 1u32, 4u16)
+	let trail = List[U8].WithCapacity(24)
+	_ = EncodeFrameHeaderInto(trail, okHdr)
+	trail.AppendSlice("abcdX".Bytes())
+	match DecodeFrameView(trail.AsSlice()) {
+		.Ok(_) => t.Fail("expected InvalidFrame on trailing byte")
+		.Err(e) => t.Assert(e.kind == .InvalidFrame, "expected InvalidFrame")
+	}
+}
+
+@Test
+pub fun TestX25519Aes256GcmTamperReplayAndZeroize(t: ^testing.Test) {
+	let kpA = KeyPair.FromSeed(MakeSeed(1u8))
+	let kpB = KeyPair.FromSeed(MakeSeed(2u8))
+	let salt = "lin-link-test-salt".Bytes()
+
+	// Reject all-zero remote public key & Curve25519 low-order point (u=1 -> all-zero shared secret).
+	let zeroPub: Array[U8, 32] = Array.Zero()
+	match DeriveSessionKeys(kpA.secret, zeroPub, true, salt) {
+		.Ok(_) => t.Fail("expected rejection of all-zero X25519 public key")
+		.Err(e) => t.Assert(e.kind == .Crypto, "expected Crypto error")
+	}
+	var lowOrder: Array[U8, 32] = Array.Zero()
+	lowOrder[0] = 1u8
+	match DeriveSessionKeys(kpA.secret, lowOrder, true, salt) {
+		.Ok(_) => t.Fail("expected rejection of low-order Curve25519 point")
+		.Err(e) => t.Assert(e.kind == .Crypto, "expected Crypto error")
+	}
+
+	let keysA = match DeriveSessionKeys(kpA.secret, kpB.public, true, salt) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let keysB = match DeriveSessionKeys(kpB.secret, kpA.public, false, salt) {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var cA = match LinkCipher.New(keysA) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var cB = match LinkCipher.New(keysB) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Bidirectional boundary lengths: 0, 1, 7, 8, 15, 16, 17, 1024, 16384.
+	let lens: List[I64] = [0, 1, 7, 8, 15, 16, 17, 1024, MAX_FRAME_PAYLOAD]
+	let wire = List[U8].WithCapacity(MAX_FRAME_PAYLOAD + 64)
+	let plain = List[U8].WithCapacity(MAX_FRAME_PAYLOAD + 64)
+	var i: I64 = 0
+	for i < lens.Len() {
+		let pt = MakeBytes(lens[i], i + 5)
+		wire.Clear()
+		plain.Clear()
+		let seq = match cA.SealFrameInto(wire, FrameHeader.Data(7u16, 0u32, 0u16), pt.AsSlice()) {
+			.Ok(s) => s
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(seq as I64, i + 1)
+		let hdr = match cB.OpenFrameInto(wire.AsSlice(), plain) {
+			.Ok(h) => h
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(hdr.streamId as I64, 7)
+		t.Assert(EqBytes(plain.AsSlice(), pt.AsSlice()), "decrypted mismatch for len=" + lens[i].ToString())
+		i += 1
+	}
+
+	// Capture a valid wire frame from A -> B, test AAD tamper, ciphertext tamper, valid open, then replay reject.
+	let msg = "secret-remote-input-event".Bytes()
+	wire.Clear()
+	_ = cA.SealFrameInto(wire, FrameHeader.Data(3u16, 0u32, 0u16), msg)
+
+	// 1. Tamper 1 bit in 16B header AAD (streamId byte) -> AuthFailed, does NOT poison ReplayWindow!
+	let badAad = List[U8].WithCapacity(wire.Len())
+	badAad.AppendSlice(wire.AsSlice())
+	badAad[4] = badAad[4] ^ 0x01u8
+	plain.Clear()
+	match cB.OpenFrameInto(badAad.AsSlice(), plain) {
+		.Ok(_) => t.Fail("expected AuthFailed on AAD tamper")
+		.Err(e) => t.Assert(e.kind == .AuthFailed, "expected AuthFailed")
+	}
+
+	// 2. Tamper 1 bit in ciphertext -> AuthFailed, still does NOT poison ReplayWindow!
+	let badCt = List[U8].WithCapacity(wire.Len())
+	badCt.AppendSlice(wire.AsSlice())
+	badCt[FRAME_HEADER_LEN + 2] = badCt[FRAME_HEADER_LEN + 2] ^ 0x80u8
+	plain.Clear()
+	match cB.OpenFrameInto(badCt.AsSlice(), plain) {
+		.Ok(_) => t.Fail("expected AuthFailed on ciphertext tamper")
+		.Err(e) => t.Assert(e.kind == .AuthFailed, "expected AuthFailed")
+	}
+
+	// 3. Original untampered frame still opens cleanly!
+	plain.Clear()
+	match cB.OpenFrameInto(wire.AsSlice(), plain) {
+		.Ok(_) => t.Assert(EqBytes(plain.AsSlice(), msg), "original frame must decrypt cleanly")
+		.Err(e) => t.Fail("original frame rejected after failed tampers: " + e.ToString())
+	}
+
+	// 4. Replaying the exact same wire frame MUST be rejected with ReplayDetected!
+	plain.Clear()
+	match cB.OpenFrameInto(wire.AsSlice(), plain) {
+		.Ok(_) => t.Fail("expected ReplayDetected on replayed frame")
+		.Err(e) => t.Assert(e.kind == .ReplayDetected, "expected ReplayDetected")
+	}
+
+	// 5. Out-of-order acceptance + old-window rejection on ReplayWindow.
+	var rw = ReplayWindow.New()
+	t.Assert(rw.Accept(100u64), "accept 100")
+	t.Assert(rw.Accept(50u64), "accept 50 within 64-slot window")
+	t.Assert(!rw.Accept(50u64), "reject duplicate 50")
+	t.Assert(!rw.Check(36u64), "reject seq 36 (diff=64 >= 64)")
+	t.Assert(rw.Accept(37u64), "accept seq 37 (diff=63)")
+
+	// 6. Zeroize closes cipher cleanly.
+	cA.Zeroize()
+	wire.Clear()
+	match cA.SealFrameInto(wire, FrameHeader.Data(1u16, 0u32, 0u16), msg) {
+		.Ok(_) => t.Fail("expected error after Zeroize()")
+		.Err(e) => t.Assert(e.kind == .Crypto, "expected Crypto error after Zeroize")
+	}
+}
+
+@Test
+pub fun TestStunRfc5389FingerprintXorMappedAndAntiAmplificationCookie(t: ^testing.Test) {
+	let txn = MakeTxnId(0x21u8)
+	let secret = "edge-turn-stateless-cookie-secret".Bytes()
+	let cookie = IssueAntiAmplificationCookie(secret, "203.0.113.42:54321", 1000)
+	t.Equal(cookie.Len(), 16)
+	t.Assert(
+		VerifyAntiAmplificationCookie(secret, "203.0.113.42:54321", 1000, 1, cookie.AsSlice()),
+		"exact bucket valid",
+	)
+	t.Assert(
+		VerifyAntiAmplificationCookie(secret, "203.0.113.42:54321", 1001, 1, cookie.AsSlice()),
+		"next bucket valid",
+	)
+	t.Assert(
+		!VerifyAntiAmplificationCookie(secret, "203.0.113.42:54321", 1005, 1, cookie.AsSlice()),
+		"expired bucket rejected",
+	)
+	t.Assert(
+		!VerifyAntiAmplificationCookie(secret, "198.51.100.9:54321", 1000, 1, cookie.AsSlice()),
+		"spoofed IP rejected",
+	)
+
+	// Encode + Decode Binding Request with SOFTWARE + Cookie + FINGERPRINT.
+	let req = StunMessage.BindingRequest(txn, "lin-link/0.1", cookie.AsSlice())
+	let reqWire = List[U8].WithCapacity(96)
+	match EncodeStunInto(reqWire, req) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let decReq = match DecodeStun(reqWire.AsSlice()) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(decReq.msgType as I64, STUN_BINDING_REQUEST as I64)
+	t.Equal(decReq.software, "lin-link/0.1")
+	t.Assert(decReq.hasFingerprint, "fingerprint must be verified")
+	t.Assert(EqBytes(decReq.cookie.AsSlice(), cookie.AsSlice()), "cookie round-trip")
+
+	// Tamper 1 bit in FINGERPRINT -> StunError!
+	let badFp = List[U8].WithCapacity(reqWire.Len())
+	badFp.AppendSlice(reqWire.AsSlice())
+	badFp[badFp.Len() - 1] = badFp[badFp.Len() - 1] ^ 0x01u8
+	match DecodeStun(badFp.AsSlice()) {
+		.Ok(_) => t.Fail("expected StunError on corrupted FINGERPRINT")
+		.Err(e) => t.Assert(e.kind == .StunError, "expected StunError")
+	}
+
+	// IPv4 XOR-MAPPED-ADDRESS round-trip (RFC 5389 §15.2: 192.0.2.1:32853).
+	let v4Addr = XorMappedAddress.V4(192u8, 0u8, 2u8, 1u8, 32853u16)
+	let resp4 = StunMessage.BindingSuccess(txn, v4Addr, "lin-edge-stun")
+	let wire4 = List[U8].WithCapacity(96)
+	_ = EncodeStunInto(wire4, resp4)
+	let dec4 = match DecodeStun(wire4.AsSlice()) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match dec4.xorMapped {
+		.Some(a) => {
+			t.Equal(a.port as I64, 32853)
+			t.Equal(a.ipBytes.Len(), 4)
+			t.Equal(a.ipBytes[0] as I64, 192)
+			t.Equal(a.ipBytes[3] as I64, 1)
+		}
+		.None => t.Fail("missing IPv4 XOR-MAPPED-ADDRESS")
+	}
+
+	// IPv6 XOR-MAPPED-ADDRESS round-trip.
+	let v6Raw: List[U8] = [
+		0x20u8, 0x01u8, 0x0Du8, 0xB8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+		0x42u8,
+	]
+	let v6Addr = match XorMappedAddress.V6(v6Raw.AsSlice(), 49152u16) {
+		.Ok(a) => a
+		.Err(_) => return
+	}
+	let resp6 = StunMessage.BindingSuccess(txn, v6Addr, "lin-edge-stun")
+	let wire6 = List[U8].WithCapacity(112)
+	_ = EncodeStunInto(wire6, resp6)
+	let dec6 = match DecodeStun(wire6.AsSlice()) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match dec6.xorMapped {
+		.Some(a) => {
+			t.Equal(a.port as I64, 49152)
+			t.Assert(EqBytes(a.ipBytes.AsSlice(), v6Raw.AsSlice()), "IPv6 XOR-MAPPED-ADDRESS mismatch")
+		}
+		.None => t.Fail("missing IPv6 XOR-MAPPED-ADDRESS")
+	}
+
+	// ICE-lite agent: direct connect path + automatic Relay fallback on timeout!
+	var agentDirect = IceLiteAgent.New(2)
+	agentDirect.AddCandidate(.Host, "192.168.1.10:5000", 65535u16, txn)
+	agentDirect.AddCandidate(.Relay, "turn.example:3478", 100u16, MakeTxnId(0x99u8))
+	let probes = match agentDirect.StartChecks("lin-link", cookie.AsSlice()) {
+		.Ok(p) => p
+		.Err(_) => return
+	}
+	t.Equal(probes.Len(), 1)
+	let stDirect = match agentDirect.OnStunResponse(wire4.AsSlice()) {
+		.Ok(s) => s
+		.Err(_) => return
+	}
+	t.Assert(stDirect == .ConnectedDirect, "expected ConnectedDirect")
+	t.Equal(agentDirect.SelectedEndpoint(), "192.168.1.10:5000")
+
+	var agentRelay = IceLiteAgent.New(2)
+	agentRelay.AddCandidate(.Host, "10.0.0.5:5000", 65535u16, MakeTxnId(0x33u8))
+	agentRelay.AddCandidate(.Relay, "turn.example:3478", 100u16, MakeTxnId(0x44u8))
+	_ = agentRelay.StartChecks("lin-link", cookie.AsSlice())
+	let stFallback = agentRelay.OnDirectTimeoutTick()
+	t.Assert(stFallback == .ConnectedRelay, "expected automatic ConnectedRelay fallback")
+	t.Equal(agentRelay.SelectedEndpoint(), "turn.example:3478")
+}
+
+@Test
+pub fun TestWeakNetworkFec15And25PercentLossReorderAndDuplicates(t: ^testing.Test) {
+	// 1. 15% loss + 30% reorder + 15% duplicates across 20 groups of 10+4 RS FEC (200 packets).
+	var sender15 = match FecSender.New(FecConfig{ dataShards: 10; parityShards: 4; maxActiveGroups: 32 }) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var recv15 = match FecReceiver.New(32) {
+		.Ok(r) => r
+		.Err(_) => return
+	}
+	var sim15 = LossyChannelSim.New(0x1515_CAFEu64, 150, 300, 150)
+
+	var g: I64 = 0
+	for g < 20 {
+		let origs = List[List[U8]].WithCapacity(10)
+		let views = List[Slice[U8]].WithCapacity(10)
+		var i: I64 = 0
+		for i < 10 {
+			let b = MakeBytes(180 + (g * 13 + i * 29) % 300, g * 100 + i)
+			origs.Push(b)
+			views.Push(b.AsSlice())
+			i += 1
+		}
+		let pkts = match sender15.EncodeGroup(views.AsSlice()) {
+			.Ok(p) => p
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		let wireBatch = List[List[U8]].WithCapacity(pkts.Len())
+		i = 0
+		for i < pkts.Len() {
+			wireBatch.Push(pkts[i].wire)
+			i += 1
+		}
+		let delivered = sim15.TransmitBatch(wireBatch, 4)
+		var recoveredOpt: ?List[List[U8]] = .None
+		i = 0
+		for i < delivered.Len() {
+			match recv15.PushPacket(delivered[i].AsSlice()) {
+				.Ok(.Some(recs)) => recoveredOpt = .Some(recs)
+				.Ok(.None) => {}
+				.Err(e) => {
+					t.Fail("15% FEC error: " + e.ToString())
+					return
+				}
+			}
+			i += 1
+		}
+		match recoveredOpt {
+			.Some(recs) => {
+				t.Equal(recs.Len(), 10)
+				i = 0
+				for i < 10 {
+					t.Assert(
+						EqBytes(recs[i].AsSlice(), origs[i].AsSlice()),
+						"15% loss payload mismatch g=" + g.ToString(),
+					)
+					i += 1
+				}
+			}
+			.None => t.Fail("15% loss failed to recover group " + g.ToString())
+		}
+		g += 1
+	}
+	t.Equal(recv15.RecoveredGroups(), 20)
+	t.Assert(sim15.dropped > 0 && sim15.reordered > 0 && sim15.duplicated > 0, "simulator must inject loss/reorder/dup")
+
+	// 2. 25% loss + 4-packet consecutive burst drop across 15 groups of 10+6 RS FEC (150 packets).
+	var sender25 = match FecSender.New(FecConfig{ dataShards: 10; parityShards: 6; maxActiveGroups: 32 }) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var recv25 = match FecReceiver.New(32) {
+		.Ok(r) => r
+		.Err(_) => return
+	}
+	var sim25 = LossyChannelSim.New(0x2525_BEEFu64, 250, 400, 200)
+	g = 0
+	for g < 15 {
+		let origs = List[List[U8]].WithCapacity(10)
+		let views = List[Slice[U8]].WithCapacity(10)
+		var i: I64 = 0
+		for i < 10 {
+			let b = MakeBytes(256 + i * 17, g * 50 + i)
+			origs.Push(b)
+			views.Push(b.AsSlice())
+			i += 1
+		}
+		let pkts = match sender25.EncodeGroup(views.AsSlice()) {
+			.Ok(p) => p
+			.Err(_) => return
+		}
+		let wireBatch = List[List[U8]].WithCapacity(pkts.Len())
+		// Drop a 4-packet consecutive burst on group 0; run 25% simulator on groups 1..14.
+		if g == 0 {
+			i = 4
+			for i < pkts.Len() {
+				wireBatch.Push(pkts[i].wire)
+				i += 1
+			}
+		} else {
+			i = 0
+			for i < pkts.Len() {
+				wireBatch.Push(pkts[i].wire)
+				i += 1
+			}
+		}
+		let delivered = if g == 0 {
+			wireBatch
+		} else {
+			sim25.TransmitBatch(wireBatch, 6)
+		}
+		var recoveredOpt: ?List[List[U8]] = .None
+		i = 0
+		for i < delivered.Len() {
+			match recv25.PushPacket(delivered[i].AsSlice()) {
+				.Ok(.Some(recs)) => recoveredOpt = .Some(recs)
+				.Ok(.None) => {}
+				.Err(e) => {
+					t.Fail("25% FEC error: " + e.ToString())
+					return
+				}
+			}
+			i += 1
+		}
+		match recoveredOpt {
+			.Some(recs) => {
+				t.Equal(recs.Len(), 10)
+				i = 0
+				for i < 10 {
+					t.Assert(EqBytes(recs[i].AsSlice(), origs[i].AsSlice()), "25% loss mismatch")
+					i += 1
+				}
+			}
+			.None => t.Fail("25% loss failed to recover group " + g.ToString())
+		}
+		g += 1
+	}
+	t.Equal(recv25.RecoveredGroups(), 15)
+
+	// 3. XOR single-parity FEC fast path (4+1) with 1 dropped data packet.
+	var xorSend = match FecSender.New(FecConfig{ dataShards: 4; parityShards: 1; maxActiveGroups: 8 }) {
+		.Ok(s) => s
+		.Err(_) => return
+	}
+	var xorRecv = match FecReceiver.New(8) {
+		.Ok(r) => r
+		.Err(_) => return
+	}
+	let xOrig: List[List[U8]] = [
+		MakeBytes(31, 1), MakeBytes(64, 2), MakeBytes(0, 3), MakeBytes(17, 4),
+	]
+	let xViews: List[Slice[U8]] = [
+		xOrig[0].AsSlice(), xOrig[1].AsSlice(), xOrig[2].AsSlice(), xOrig[3].AsSlice(),
+	]
+	let xPkts = match xorSend.EncodeGroup(xViews.AsSlice()) {
+		.Ok(p) => p
+		.Err(_) => return
+	}
+	// Drop packet 1, feed packets 0, 2, 3, 4 (parity).
+	_ = xorRecv.PushPacket(xPkts[0].wire.AsSlice())
+	_ = xorRecv.PushPacket(xPkts[2].wire.AsSlice())
+	_ = xorRecv.PushPacket(xPkts[3].wire.AsSlice())
+	match xorRecv.PushPacket(xPkts[4].wire.AsSlice()) {
+		.Ok(.Some(recs)) => {
+			t.Equal(recs.Len(), 4)
+			t.Assert(EqBytes(recs[1].AsSlice(), xOrig[1].AsSlice()), "XOR FEC recovered dropped shard 1")
+			t.Equal(recs[2].Len(), 0)
+		}
+		_ => t.Fail("XOR FEC recovery failed")
+	}
+}
+
+@Test
+pub fun TestMuxHoLFreeAimdAndConcurrentRace(t: ^testing.Test) {
+	let kpA = KeyPair.FromSeed(MakeSeed(11u8))
+	let kpB = KeyPair.FromSeed(MakeSeed(22u8))
+	let salt = "mux-salt".Bytes()
+	let kA = match DeriveSessionKeys(kpA.secret, kpB.public, true, salt) {
+		.Ok(k) => k
+		.Err(_) => return
+	}
+	let kB = match DeriveSessionKeys(kpB.secret, kpA.public, false, salt) {
+		.Ok(k) => k
+		.Err(_) => return
+	}
+	let cA = match LinkCipher.New(kA) {
+		.Ok(c) => c
+		.Err(_) => return
+	}
+	let cB = match LinkCipher.New(kB) {
+		.Ok(c) => c
+		.Err(_) => return
+	}
+
+	let muxA = match MuxSession.New(cA, 256, 8) {
+		.Ok(m) => m
+		.Err(_) => return
+	}
+	let muxB = match MuxSession.New(cB, 256, 8) {
+		.Ok(m) => m
+		.Err(_) => return
+	}
+	muxA.OpenStream(1u16)
+	muxA.OpenStream(2u16)
+	muxB.OpenStream(1u16)
+	muxB.OpenStream(2u16)
+
+	// HoL independence: send frame on stream 2 (held/delayed), send frame on stream 1 -> delivered immediately!
+	let wire2 = List[U8].WithCapacity(128)
+	let wire1 = List[U8].WithCapacity(128)
+	_ = muxA.SendStreamFrame(2u16, "video-frame-delayed".Bytes(), wire2)
+	_ = muxA.SendStreamFrame(1u16, "mouse-click-urgent".Bytes(), wire1)
+
+	let sid1 = match muxB.ReceiveWireFrame(wire1.AsSlice()) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(sid1 as I64, 1)
+	match muxB.PopStreamMessage(1u16) {
+		.Some(m) => t.Equal(String.FromBytes(m.AsSlice()), "mouse-click-urgent")
+		.None => t.Fail("stream 1 must not be head-of-line blocked by stream 2")
+	}
+	_ = muxB.ReceiveWireFrame(wire2.AsSlice())
+	match muxB.PopStreamMessage(2u16) {
+		.Some(m) => t.Equal(String.FromBytes(m.AsSlice()), "video-frame-delayed")
+		.None => t.Fail("stream 2 message missing")
+	}
+
+	// AIMD congestion + adaptive FEC parity escalation under rising loss.
+	let snap0 = muxA.OnDeliveryStats(20, 0, 20_000)
+	t.Assert(snap0.cwndBytes > INIT_CWND_BYTES, "cwnd grows on lossless ACKs")
+	t.Equal(snap0.recommendedParity, 1)
+	_ = muxA.OnDeliveryStats(8, 2, 45_000)
+	let snapHigh = muxA.OnDeliveryStats(7, 3, 60_000)
+	t.Assert(snapHigh.cwndBytes < snap0.cwndBytes, "cwnd shrinks on packet loss")
+	t.Assert(snapHigh.recommendedParity >= 4, "adaptive FEC parity must scale up under high loss")
+
+	muxA.Zeroize()
+	muxB.Zeroize()
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+pub fun TestMuxMultiStreamConcurrentRace(t: ^testing.Test) {
+	let kpA = KeyPair.FromSeed(MakeSeed(33u8))
+	let kpB = KeyPair.FromSeed(MakeSeed(44u8))
+	let salt = "race-salt".Bytes()
+	let kA = match DeriveSessionKeys(kpA.secret, kpB.public, true, salt) {
+		.Ok(k) => k
+		.Err(_) => return
+	}
+	let kB = match DeriveSessionKeys(kpB.secret, kpA.public, false, salt) {
+		.Ok(k) => k
+		.Err(_) => return
+	}
+	let cA = match LinkCipher.New(kA) {
+		.Ok(c) => c
+		.Err(_) => return
+	}
+	let cB = match LinkCipher.New(kB) {
+		.Ok(c) => c
+		.Err(_) => return
+	}
+
+	let muxA = match MuxSession.New(cA, 256, 8) {
+		.Ok(m) => m
+		.Err(_) => return
+	}
+	let muxB = match MuxSession.New(cB, 256, 8) {
+		.Ok(m) => m
+		.Err(_) => return
+	}
+
+	var s: I64 = 1
+	for s <= 4 {
+		muxA.OpenStream(s as U16)
+		muxB.OpenStream(s as U16)
+		s += 1
+	}
+
+	let doneCh: Channel[I64] = Channel[I64].New(4)
+	s = 1
+	for s <= 4 {
+		let sid = s as U16
+		_ = spawn {
+			let wire = List[U8].WithCapacity(256)
+			var ok: I64 = 0
+			var k: I64 = 0
+			for k < 40 {
+				let msg = "s" + (sid as I64).ToString() + ":" + k.ToString()
+				match muxA.SendStreamFrame(sid, msg.Bytes(), wire) {
+					.Ok(_) => {
+						match muxB.ReceiveWireFrame(wire.AsSlice()) {
+							.Ok(gotSid) => {
+								if gotSid == sid {
+									if let .Some(_) = muxB.PopStreamMessage(sid) {
+										ok += 1
+									}
+								}
+							}
+							.Err(_) => {}
+						}
+					}
+					.Err(_) => {}
+				}
+				k += 1
+			}
+			_ = doneCh <- ok
+		}
+		s += 1
+	}
+
+	var totalOk: I64 = 0
+	s = 0
+	for s < 4 {
+		if let .Some(v) = <-doneCh {
+			totalOk += v
+		}
+		s += 1
+	}
+	t.Equal(totalOk, 160)
+	muxA.Zeroize()
+	muxB.Zeroize()
+}

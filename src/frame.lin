@@ -1,0 +1,160 @@
+//! Fixed 16-byte aligned zero-copy frame header codec for `lin-link`.
+//!
+//! Wire layout (big-endian, 16 bytes):
+//! ```text
+//! [0..2]  magic      : "LL" (0x4C, 0x4C)
+//! [2]     ver_flags  : high nibble = version (1), low nibble = flags
+//! [3..5]  streamId   : U16
+//! [5..9]  seq        : U32
+//! [9..11] fecGroup   : U16
+//! [11]    fecIdx     : U8
+//! [12]    fecData    : U8
+//! [13]    fecParity  : U8
+//! [14..16] payloadLen: U16 (strictly <= MAX_FRAME_PAYLOAD = 16384)
+//! ```
+
+/// Magic byte 0 (`'L'`).
+pub const FRAME_MAGIC_0: U8 = b'L'
+
+/// Magic byte 1 (`'L'`).
+pub const FRAME_MAGIC_1: U8 = b'L'
+
+/// Current wire protocol version (stored in high nibble of `ver_flags`).
+pub const FRAME_VERSION: U8 = 1u8
+
+/// Fixed frame header size in bytes.
+pub const FRAME_HEADER_LEN: I64 = 16
+
+/// AES-256-GCM authentication tag size in bytes.
+pub const AEAD_TAG_LEN: I64 = 16
+
+/// Hard upper bound on a single frame's payload length (16 KiB, anti-OOM bomb).
+pub const MAX_FRAME_PAYLOAD: I64 = 16384
+
+/// Flag bit: frame carries user stream data.
+pub const FLAG_DATA: U8 = 0x01u8
+
+/// Flag bit: frame carries FEC parity shard.
+pub const FLAG_FEC_PARITY: U8 = 0x02u8
+
+/// Flag bit: frame carries transport acknowledgement / feedback.
+pub const FLAG_ACK: U8 = 0x04u8
+
+/// Flag bit: key-update epoch marker.
+pub const FLAG_KEY_UPDATE: U8 = 0x08u8
+
+/// Decoded 16-byte fixed frame header.
+pub struct FrameHeader {
+	pub version: U8
+	pub flags: U8
+	pub streamId: U16
+	pub seq: U32
+	pub fecGroup: U16
+	pub fecIdx: U8
+	pub fecData: U8
+	pub fecParity: U8
+	pub payloadLen: U16
+}
+
+def FrameHeader {
+	/// Constructs a standard v1 data frame header.
+	pub fun Data(streamId: U16, seq: U32, payloadLen: U16) -> FrameHeader {
+		FrameHeader{
+			version: FRAME_VERSION
+			flags: FLAG_DATA
+			streamId: streamId
+			seq: seq
+			fecGroup: 0u16
+			fecIdx: 0u8
+			fecData: 0u8
+			fecParity: 0u8
+			payloadLen: payloadLen
+		}
+	}
+
+	/// Validates header version, flags, payloadLen budget, and FEC shard index consistency.
+	pub fun Validate(self) -> Unit ! LinkError {
+		if self.version != FRAME_VERSION {
+			return .Err(LinkError.New(.InvalidFrame, "unsupported frame version"))
+		}
+		if (self.flags & 0xF0u8) != 0u8 {
+			return .Err(LinkError.New(.InvalidFrame, "invalid frame flags"))
+		}
+		if self.payloadLen as I64 > MAX_FRAME_PAYLOAD {
+			return .Err(LinkError.New(.LimitExceeded, "frame payloadLen exceeds MAX_FRAME_PAYLOAD"))
+		}
+		let d = self.fecData as I64
+		let p = self.fecParity as I64
+		let idx = self.fecIdx as I64
+		if d > 0 || p > 0 {
+			if d <= 0 || d + p > 255 || idx >= d + p {
+				return .Err(LinkError.New(.InvalidFrame, "invalid FEC header shard metadata"))
+			}
+		} else if idx != 0 {
+			return .Err(LinkError.New(.InvalidFrame, "non-zero fecIdx without FEC group"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Zero-copy decoded frame view borrowing the payload slice directly from the input buffer.
+pub struct FrameView {
+	pub header: FrameHeader
+	pub payload: Slice[U8]
+}
+
+/// Encodes a validated 16-byte `FrameHeader` into `dst`.
+pub fun EncodeFrameHeaderInto(dst: List[U8], hdr: FrameHeader) -> Unit ! LinkError {
+	try hdr.Validate()
+	dst.Reserve(FRAME_HEADER_LEN)
+	dst.Push(FRAME_MAGIC_0)
+	dst.Push(FRAME_MAGIC_1)
+	dst.Push(((hdr.version & 0x0Fu8) << 4u8) | (hdr.flags & 0x0Fu8))
+	AppendU16BE(dst, hdr.streamId)
+	AppendU32BE(dst, hdr.seq)
+	AppendU16BE(dst, hdr.fecGroup)
+	dst.Push(hdr.fecIdx)
+	dst.Push(hdr.fecData)
+	dst.Push(hdr.fecParity)
+	AppendU16BE(dst, hdr.payloadLen)
+	.Ok(.())
+}
+
+/// Parses and validates a 16-byte `FrameHeader` from `raw[0..16]` using overflow-safe bounds.
+pub fun DecodeFrameHeader(raw: Slice[U8]) -> FrameHeader ! LinkError {
+	if raw.Len() < FRAME_HEADER_LEN {
+		return .Err(LinkError.New(.InvalidFrame, "frame truncated before 16-byte header"))
+	}
+	if raw[0] != FRAME_MAGIC_0 || raw[1] != FRAME_MAGIC_1 {
+		return .Err(LinkError.New(.InvalidFrame, "invalid frame magic"))
+	}
+	let vf = raw[2]
+	let hdr = FrameHeader{
+		version: (vf >> 4u8) & 0x0Fu8
+		flags: vf & 0x0Fu8
+		streamId: ReadU16BE(raw, 3)
+		seq: ReadU32BE(raw, 5)
+		fecGroup: ReadU16BE(raw, 9)
+		fecIdx: raw[11]
+		fecData: raw[12]
+		fecParity: raw[13]
+		payloadLen: ReadU16BE(raw, 14)
+	}
+	try hdr.Validate()
+	.Ok(hdr)
+}
+
+/// Decodes a plaintext frame (`[header:16][payload:payloadLen]`) as a zero-copy `FrameView`,
+/// rejecting truncated frames and trailing bytes.
+pub fun DecodeFrameView(raw: Slice[U8]) -> FrameView ! LinkError {
+	let hdr = try DecodeFrameHeader(raw)
+	let rem = raw.Len() - FRAME_HEADER_LEN
+	let want = hdr.payloadLen as I64
+	if rem < want {
+		return .Err(LinkError.New(.InvalidFrame, "frame payload truncated"))
+	}
+	if rem > want {
+		return .Err(LinkError.New(.InvalidFrame, "frame contains trailing bytes"))
+	}
+	.Ok(FrameView{ header: hdr; payload: raw[FRAME_HEADER_LEN..FRAME_HEADER_LEN + want] })
+}

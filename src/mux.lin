@@ -1,0 +1,304 @@
+//! Head-of-line-free multi-stream multiplexer (`MuxSession`) with AIMD congestion control,
+//! RFC 6298 RTT smoothing, and adaptive FEC parity recommendation.
+
+/// Default minimum congestion window (4 KiB).
+pub const MIN_CWND_BYTES: I64 = 4096
+
+/// Default initial congestion window (32 KiB).
+pub const INIT_CWND_BYTES: I64 = 32768
+
+/// Default maximum congestion window (4 MiB).
+pub const MAX_CWND_BYTES: I64 = 4_194_304
+
+/// Default per-stream inbound queue depth cap (anti-OOM).
+pub const DEFAULT_MAX_QUEUED_PER_STREAM: I64 = 256
+
+/// Snapshot of AIMD congestion, RTT, loss, and adaptive FEC recommendation.
+pub struct AimdSnapshot {
+	pub cwndBytes: I64
+	pub srttMicros: I64
+	pub rttVarMicros: I64
+	pub lossPermille: I64
+	pub recommendedParity: I64
+}
+
+/// Integer AIMD congestion + RFC 6298 EWMA RTT estimator driving adaptive FEC parity shards.
+pub struct AimdController {
+	cwndBytes: I64
+	minCwnd: I64
+	maxCwnd: I64
+	mssBytes: I64
+	srttMicros: I64
+	rttVarMicros: I64
+	hasRtt: Bool
+	ewmaLossPermille: I64
+	maxParity: I64
+}
+
+def AimdController {
+	pub fun New(maxParity: I64) -> AimdController {
+		AimdController{
+			cwndBytes: INIT_CWND_BYTES
+			minCwnd: MIN_CWND_BYTES
+			maxCwnd: MAX_CWND_BYTES
+			mssBytes: 1200
+			srttMicros: 0
+			rttVarMicros: 0
+			hasRtt: false
+			ewmaLossPermille: 0
+			maxParity: if maxParity < 1 {
+				1
+			} else if maxParity > 16 {
+				16
+			} else {
+				maxParity
+			}
+		}
+	}
+
+	/// Updates RTT, smoothed loss rate (in permille, `150 == 15.0%`), congestion window (AIMD),
+	/// and returns an updated `AimdSnapshot` including recommended `parityShards`.
+	pub fun OnFeedback(var self, ackedPkts: I64, lostPkts: I64, rttMicros: I64) -> AimdSnapshot {
+		if rttMicros > 0 {
+			if !self.hasRtt {
+				self.srttMicros = rttMicros
+				self.rttVarMicros = rttMicros / 2
+				self.hasRtt = true
+			} else {
+				let diff = if rttMicros > self.srttMicros {
+					rttMicros - self.srttMicros
+				} else {
+					self.srttMicros - rttMicros
+				}
+				self.rttVarMicros = (self.rttVarMicros * 3 + diff) / 4
+				self.srttMicros = (self.srttMicros * 7 + rttMicros) / 8
+			}
+		}
+
+		let total = ackedPkts + lostPkts
+		if total > 0 {
+			let samplePermille = lostPkts * 1000 / total
+			// Smooth loss rate (alpha = 1/2 for rapid adaptation on weak networks).
+			self.ewmaLossPermille = (self.ewmaLossPermille + samplePermille) / 2
+		}
+
+		if lostPkts > 0 {
+			// Multiplicative decrease on congestion/loss.
+			let half = self.cwndBytes / 2
+			self.cwndBytes = if half < self.minCwnd {
+				self.minCwnd
+			} else {
+				half
+			}
+		} else if ackedPkts > 0 {
+			// Additive increase (~1 MSS per RTT window).
+			let next = self.cwndBytes + self.mssBytes
+			self.cwndBytes = if next > self.maxCwnd {
+				self.maxCwnd
+			} else {
+				next
+			}
+		}
+
+		self.Snapshot()
+	}
+
+	/// Returns current AIMD metrics and adaptive FEC parity recommendation.
+	pub fun Snapshot(self) -> AimdSnapshot {
+		let loss = self.ewmaLossPermille
+		let rawParity: I64 = if loss <= 10 {
+			1
+		} else if loss <= 80 {
+			2
+		} else if loss <= 180 {
+			4
+		} else if loss <= 280 {
+			6
+		} else {
+			8
+		}
+		let parity = if rawParity > self.maxParity {
+			self.maxParity
+		} else {
+			rawParity
+		}
+		AimdSnapshot{
+			cwndBytes: self.cwndBytes
+			srttMicros: self.srttMicros
+			rttVarMicros: self.rttVarMicros
+			lossPermille: loss
+			recommendedParity: parity
+		}
+	}
+}
+
+struct StreamSlot {
+	open: Bool
+	queue: List[List[U8]]
+	readCursor: I64
+	rxBytes: I64
+	txBytes: I64
+}
+
+struct MuxState {
+	cipher: LinkCipher
+	streams: Map[I64, StreamSlot]
+	aimd: AimdController
+	maxQueuedPerStream: I64
+	rxScratch: List[U8]
+}
+
+/// Thread-safe, head-of-line-free encrypted multi-stream session (`--race` clean).
+///
+/// Each `streamId` owns an independent bounded receive queue so packet loss or backpressure
+/// on one stream never stalls delivery on sibling streams (e.g., input events vs video frames).
+pub struct MuxSession {
+	state: ^MuxState
+	lock: LinkLock
+}
+
+def MuxSession {
+	/// Creates a `MuxSession` wrapping an authenticated `LinkCipher`.
+	pub fun New(cipher: LinkCipher, maxQueuedPerStream: I64, maxParity: I64) -> MuxSession ! LinkError {
+		if maxQueuedPerStream < 1 || maxQueuedPerStream > 65536 {
+			return .Err(LinkError.New(.InvalidInput, "maxQueuedPerStream out of range"))
+		}
+		.Ok(MuxSession{
+			state: box MuxState{
+				cipher: cipher
+				streams: [:]
+				aimd: AimdController.New(maxParity)
+				maxQueuedPerStream: maxQueuedPerStream
+				rxScratch: List[U8].WithCapacity(4096)
+			}
+			lock: LinkLock.New()
+		})
+	}
+
+	/// Opens or ensures stream `streamId` is active.
+	pub fun OpenStream(self, streamId: U16) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let key = streamId as I64
+		if !(*self.state).streams.Has(key) {
+			(*self.state).streams.Set(key, StreamSlot{
+				open: true
+				queue: []
+				readCursor: 0
+				rxBytes: 0
+				txBytes: 0
+			})
+		}
+	}
+
+	/// Closes stream `streamId` and releases its buffered messages.
+	pub fun CloseStream(self, streamId: U16) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		_ = (*self.state).streams.Delete(streamId as I64)
+	}
+
+	/// Encrypts `payload` for `streamId` into `outWire` (clearing `outWire` first).
+	/// Returns the assigned monotonic packet sequence number.
+	pub fun SendStreamFrame(self, streamId: U16, payload: Slice[U8], outWire: List[U8]) -> U64 ! LinkError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		let key = streamId as I64
+		let slot = match (*st).streams.Get(key) {
+			.Some(s) => s
+			.None => return .Err(LinkError.New(.StreamClosed, "stream not open"))
+		}
+		if !slot.open {
+			return .Err(LinkError.New(.StreamClosed, "stream closed"))
+		}
+		outWire.Clear()
+		let hdr = FrameHeader.Data(streamId, 0u32, payload.Len() as U16)
+		let seq = try (*st).cipher.SealFrameInto(outWire, hdr, payload)
+		var updated = slot
+		updated.txBytes += payload.Len()
+		(*st).streams.Set(key, updated)
+		.Ok(seq)
+	}
+
+	/// Authenticates and decrypts an inbound wire frame, routing plaintext directly into
+	/// the target `streamId`'s independent queue without blocking sibling streams.
+	/// Returns the target `streamId`.
+	pub fun ReceiveWireFrame(self, wire: Slice[U8]) -> U16 ! LinkError {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		(*st).rxScratch.Clear()
+		let hdr = try (*st).cipher.OpenFrameInto(wire, (*st).rxScratch)
+		let key = hdr.streamId as I64
+		var slot = match (*st).streams.Get(key) {
+			.Some(s) => s
+			.None => StreamSlot{
+				open: true
+				queue: []
+				readCursor: 0
+				rxBytes: 0
+				txBytes: 0
+			}
+		}
+		if !slot.open {
+			return .Err(LinkError.New(.StreamClosed, "inbound frame for closed stream"))
+		}
+		let queued = slot.queue.Len() - slot.readCursor
+		if queued >= (*st).maxQueuedPerStream {
+			return .Err(LinkError.New(.BufferFull, "stream inbound queue full"))
+		}
+		let msg = List[U8].WithCapacity((*st).rxScratch.Len())
+		msg.AppendSlice((*st).rxScratch.AsSlice())
+		slot.queue.Push(msg)
+		slot.rxBytes += msg.Len()
+		(*st).streams.Set(key, slot)
+		.Ok(hdr.streamId)
+	}
+
+	/// Pops the next queued plaintext message for `streamId`, or `.None` if empty.
+	pub fun PopStreamMessage(self, streamId: U16) -> ?List[U8] {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		let st = self.state
+		let key = streamId as I64
+		var slot = match (*st).streams.Get(key) {
+			.Some(s) => s
+			.None => return .None
+		}
+		if slot.readCursor >= slot.queue.Len() {
+			return .None
+		}
+		let msg = slot.queue[slot.readCursor]
+		slot.readCursor += 1
+		// Compact queue lazily once consumed prefix reaches half capacity.
+		if slot.readCursor >= 32 && slot.readCursor * 2 >= slot.queue.Len() {
+			let rem = slot.queue.Len() - slot.readCursor
+			let compact = List[List[U8]].WithCapacity(rem)
+			var i = slot.readCursor
+			for i < slot.queue.Len() {
+				compact.Push(slot.queue[i])
+				i += 1
+			}
+			slot.queue = compact
+			slot.readCursor = 0
+		}
+		(*st).streams.Set(key, slot)
+		.Some(msg)
+	}
+
+	/// Feeds delivery feedback to AIMD controller and returns updated congestion/FEC snapshot.
+	pub fun OnDeliveryStats(self, ackedPkts: I64, lostPkts: I64, rttMicros: I64) -> AimdSnapshot {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).aimd.OnFeedback(ackedPkts, lostPkts, rttMicros)
+	}
+
+	/// Wipes all session keys and closes all streams.
+	pub fun Zeroize(self) {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).cipher.Zeroize()
+		(*self.state).streams = [:]
+	}
+}
