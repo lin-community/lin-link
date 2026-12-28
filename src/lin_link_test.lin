@@ -721,3 +721,87 @@ pub fun TestMuxMultiStreamConcurrentRace(t: ^testing.Test) {
 	muxA.Zeroize()
 	muxB.Zeroize()
 }
+
+@Test
+pub fun TestHardeningFingerprintPriorityZeroizeAndMaxStreams(t: ^testing.Test) {
+	// 1. IceLiteAgent.OnStunResponse must reject STUN response lacking FINGERPRINT.
+	let txn = MakeTxnId(0x66u8)
+	var noFpMsg = StunMessage.BindingSuccess(txn, XorMappedAddress.V4(192u8, 0u8, 2u8, 9u8, 40000u16), "no-fp")
+	noFpMsg.hasFingerprint = false
+	let noFpWire = List[U8].WithCapacity(64)
+	_ = EncodeStunInto(noFpWire, noFpMsg)
+	var agent = IceLiteAgent.New(2)
+	agent.AddCandidate(.Host, "10.0.0.1:5000", 65535u16, txn)
+	_ = agent.StartChecks("lin-link", "".Bytes())
+	match agent.OnStunResponse(noFpWire.AsSlice()) {
+		.Ok(_) => t.Fail("expected StunError when FINGERPRINT is missing")
+		.Err(e) => t.Assert(e.kind == .StunError, "expected StunError for missing FINGERPRINT")
+	}
+	t.Assert(agent.State() == .Checking, "agent state must remain Checking after rejected response")
+
+	// 2. ComputeCandidatePriority clamps componentId == 0 to 1 (no carry into bit 8).
+	let p0 = ComputeCandidatePriority(.Host, 0u16, 0u8)
+	let p1 = ComputeCandidatePriority(.Host, 0u16, 1u8)
+	t.Equal(p0 as I64, p1 as I64)
+	t.Equal((p0 & 0xFFu32) as I64, 255)
+	t.Equal(((p0 >> 8u32) & 0xFFFFu32) as I64, 0)
+
+	// 3 & 4. MuxSession enforces maxStreams cap on ReceiveWireFrame and wipes rxScratch on Zeroize.
+	let kpA = KeyPair.FromSeed(MakeSeed(71u8))
+	let kpB = KeyPair.FromSeed(MakeSeed(72u8))
+	let salt = "harden-salt".Bytes()
+	let kA = match DeriveSessionKeys(kpA.secret, kpB.public, true, salt) {
+		.Ok(k) => k
+		.Err(_) => return
+	}
+	let kB = match DeriveSessionKeys(kpB.secret, kpA.public, false, salt) {
+		.Ok(k) => k
+		.Err(_) => return
+	}
+	let cA = match LinkCipher.New(kA) {
+		.Ok(c) => c
+		.Err(_) => return
+	}
+	let cB = match LinkCipher.New(kB) {
+		.Ok(c) => c
+		.Err(_) => return
+	}
+
+	let muxA = match MuxSession.NewWithMaxStreams(cA, 64, 4, 8) {
+		.Ok(m) => m
+		.Err(_) => return
+	}
+	let muxB = match MuxSession.NewWithMaxStreams(cB, 64, 4, 2) {
+		.Ok(m) => m
+		.Err(_) => return
+	}
+	muxA.OpenStream(1u16)
+	muxA.OpenStream(2u16)
+	muxA.OpenStream(3u16)
+
+	let w1 = List[U8].WithCapacity(64)
+	let w2 = List[U8].WithCapacity(64)
+	let w3 = List[U8].WithCapacity(64)
+	_ = muxA.SendStreamFrame(1u16, "s1-secret".Bytes(), w1)
+	_ = muxA.SendStreamFrame(2u16, "s2-secret".Bytes(), w2)
+	_ = muxA.SendStreamFrame(3u16, "s3-overflow".Bytes(), w3)
+
+	match muxB.ReceiveWireFrame(w1.AsSlice()) {
+		.Ok(sid) => t.Equal(sid as I64, 1)
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match muxB.ReceiveWireFrame(w2.AsSlice()) {
+		.Ok(sid) => t.Equal(sid as I64, 2)
+		.Err(e) => t.Fail(e.ToString())
+	}
+	// 3rd distinct stream exceeds maxStreams=2 -> must fail closed with LimitExceeded!
+	match muxB.ReceiveWireFrame(w3.AsSlice()) {
+		.Ok(_) => t.Fail("expected LimitExceeded when maxStreams is exceeded")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "expected LimitExceeded")
+	}
+
+	muxB.Zeroize()
+	t.Equal(muxB.ScratchLenForTest(), 0)
+	t.Assert(muxB.PopStreamMessage(1u16) == .None, "streams cleared after Zeroize")
+	muxA.Zeroize()
+}

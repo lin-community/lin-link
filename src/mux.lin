@@ -1,6 +1,8 @@
 //! Head-of-line-free multi-stream multiplexer (`MuxSession`) with AIMD congestion control,
 //! RFC 6298 RTT smoothing, and adaptive FEC parity recommendation.
 
+import std.crypto
+
 /// Default minimum congestion window (4 KiB).
 pub const MIN_CWND_BYTES: I64 = 4096
 
@@ -12,6 +14,9 @@ pub const MAX_CWND_BYTES: I64 = 4_194_304
 
 /// Default per-stream inbound queue depth cap (anti-OOM).
 pub const DEFAULT_MAX_QUEUED_PER_STREAM: I64 = 256
+
+/// Default maximum concurrent streams allowed per `MuxSession` (anti-OOM).
+pub const DEFAULT_MAX_STREAMS: I64 = 1024
 
 /// Snapshot of AIMD congestion, RTT, loss, and adaptive FEC recommendation.
 pub struct AimdSnapshot {
@@ -145,6 +150,7 @@ struct MuxState {
 	streams: Map[I64, StreamSlot]
 	aimd: AimdController
 	maxQueuedPerStream: I64
+	maxStreams: I64
 	rxScratch: List[U8]
 }
 
@@ -158,10 +164,23 @@ pub struct MuxSession {
 }
 
 def MuxSession {
-	/// Creates a `MuxSession` wrapping an authenticated `LinkCipher`.
+	/// Creates a `MuxSession` wrapping an authenticated `LinkCipher` with `DEFAULT_MAX_STREAMS`.
 	pub fun New(cipher: LinkCipher, maxQueuedPerStream: I64, maxParity: I64) -> MuxSession ! LinkError {
+		MuxSession.NewWithMaxStreams(cipher, maxQueuedPerStream, maxParity, DEFAULT_MAX_STREAMS)
+	}
+
+	/// Creates a `MuxSession` with an explicit concurrent stream cap `maxStreams` (`[1, 65536]`).
+	pub fun NewWithMaxStreams(
+		cipher: LinkCipher,
+		maxQueuedPerStream: I64,
+		maxParity: I64,
+		maxStreams: I64,
+	) -> MuxSession ! LinkError {
 		if maxQueuedPerStream < 1 || maxQueuedPerStream > 65536 {
 			return .Err(LinkError.New(.InvalidInput, "maxQueuedPerStream out of range"))
+		}
+		if maxStreams < 1 || maxStreams > 65536 {
+			return .Err(LinkError.New(.InvalidInput, "maxStreams out of range"))
 		}
 		.Ok(MuxSession{
 			state: box MuxState{
@@ -169,6 +188,7 @@ def MuxSession {
 				streams: [:]
 				aimd: AimdController.New(maxParity)
 				maxQueuedPerStream: maxQueuedPerStream
+				maxStreams: maxStreams
 				rxScratch: List[U8].WithCapacity(4096)
 			}
 			lock: LinkLock.New()
@@ -233,12 +253,19 @@ def MuxSession {
 		let key = hdr.streamId as I64
 		var slot = match (*st).streams.Get(key) {
 			.Some(s) => s
-			.None => StreamSlot{
-				open: true
-				queue: []
-				readCursor: 0
-				rxBytes: 0
-				txBytes: 0
+			.None => {
+				if (*st).streams.Len() >= (*st).maxStreams {
+					crypto.Zeroize((*st).rxScratch.AsSlice())
+					(*st).rxScratch.Clear()
+					return .Err(LinkError.New(.LimitExceeded, "MuxSession maxStreams limit exceeded"))
+				}
+				StreamSlot{
+					open: true
+					queue: []
+					readCursor: 0
+					rxBytes: 0
+					txBytes: 0
+				}
 			}
 		}
 		if !slot.open {
@@ -294,11 +321,30 @@ def MuxSession {
 		(*self.state).aimd.OnFeedback(ackedPkts, lostPkts, rttMicros)
 	}
 
-	/// Wipes all session keys and closes all streams.
+	/// Wipes all session keys, scratch plaintext buffer, queued messages, and closes all streams.
 	pub fun Zeroize(self) {
 		self.lock.Lock()
 		defer self.lock.Unlock()
-		(*self.state).cipher.Zeroize()
-		(*self.state).streams = [:]
+		let st = self.state
+		(*st).cipher.Zeroize()
+		crypto.Zeroize((*st).rxScratch.AsSlice())
+		(*st).rxScratch.Clear()
+		for k in (*st).streams.Keys() {
+			if let .Some(slot) = (*st).streams.Get(k) {
+				var i: I64 = 0
+				for i < slot.queue.Len() {
+					crypto.Zeroize(slot.queue[i].AsSlice())
+					i += 1
+				}
+			}
+		}
+		(*st).streams = [:]
+	}
+
+	/// Returns the current length of internal `rxScratch` (primarily for zeroization tests).
+	pub fun ScratchLenForTest(self) -> I64 {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		(*self.state).rxScratch.Len()
 	}
 }

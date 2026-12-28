@@ -412,7 +412,7 @@ pub struct IceCandidate {
 	pub succeeded: Bool
 }
 
-/// Computes RFC 8445 candidate priority.
+/// Computes RFC 8445 candidate priority (clamping `componentId == 0` to `1` to prevent bit-8 carry).
 @NoGC
 pub fun ComputeCandidatePriority(kind: CandidateKind, localPref: U16, componentId: U8) -> U32 {
 	let typePref: U32 = match kind {
@@ -420,7 +420,13 @@ pub fun ComputeCandidatePriority(kind: CandidateKind, localPref: U16, componentI
 		.ServerReflexive => 100u32
 		.Relay => 0u32
 	}
-	(typePref << 24u32) | ((localPref as U32) << 8u32) | 256u32 - componentId as U32
+	let cid: U32 = if componentId == 0u8 {
+		1u32
+	} else {
+		componentId as U32
+	}
+	let compPart: U32 = 256u32 - cid
+	(typePref << 24u32) | ((localPref as U32) << 8u32) | compPart
 }
 
 /// ICE-lite connectivity state machine status.
@@ -485,9 +491,13 @@ def IceLiteAgent {
 		.Ok(probes)
 	}
 
-	/// Processes an incoming STUN Binding Success Response, selecting the matching candidate if valid.
+	/// Processes an incoming STUN Binding Success Response, requiring `FINGERPRINT` and
+	/// selecting the matching candidate if valid.
 	pub fun OnStunResponse(var self, raw: Slice[U8]) -> IceState ! LinkError {
 		let msg = try DecodeStun(raw)
+		if !msg.hasFingerprint {
+			return .Err(LinkError.New(.StunError, "STUN response missing required FINGERPRINT"))
+		}
 		if msg.msgType != STUN_BINDING_SUCCESS {
 			return .Ok(self.state)
 		}
