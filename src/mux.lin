@@ -269,10 +269,14 @@ def MuxSession {
 			}
 		}
 		if !slot.open {
+			crypto.Zeroize((*st).rxScratch.AsSlice())
+			(*st).rxScratch.Clear()
 			return .Err(LinkError.New(.StreamClosed, "inbound frame for closed stream"))
 		}
 		let queued = slot.queue.Len() - slot.readCursor
 		if queued >= (*st).maxQueuedPerStream {
+			crypto.Zeroize((*st).rxScratch.AsSlice())
+			(*st).rxScratch.Clear()
 			return .Err(LinkError.New(.BufferFull, "stream inbound queue full"))
 		}
 		let msg = List[U8].WithCapacity((*st).rxScratch.Len())

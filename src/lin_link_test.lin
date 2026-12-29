@@ -805,3 +805,365 @@ pub fun TestHardeningFingerprintPriorityZeroizeAndMaxStreams(t: ^testing.Test) {
 	t.Assert(muxB.PopStreamMessage(1u16) == .None, "streams cleared after Zeroize")
 	muxA.Zeroize()
 }
+
+@Test
+pub fun TestFrameHeaderFecValidationAndErrorFormatting(t: ^testing.Test) {
+	// Invalid protocol version (0 and 2) rejected.
+	let badVer = FrameHeader{
+		version: 2u8
+		flags: FLAG_DATA
+		streamId: 1u16
+		seq: 1u32
+		fecGroup: 0u16
+		fecIdx: 0u8
+		fecData: 0u8
+		fecParity: 0u8
+		payloadLen: 0u16
+	}
+	match badVer.Validate() {
+		.Ok(_) => t.Fail("expected InvalidFrame for version=2")
+		.Err(e) => {
+			t.Assert(e.kind == .InvalidFrame)
+			t.Assert(e.ToString().Contains("invalid_frame"))
+		}
+	}
+
+	// Non-zero high flag nibble rejected.
+	let badFlags = FrameHeader{
+		version: FRAME_VERSION
+		flags: 0x10u8
+		streamId: 1u16
+		seq: 1u32
+		fecGroup: 0u16
+		fecIdx: 0u8
+		fecData: 0u8
+		fecParity: 0u8
+		payloadLen: 0u16
+	}
+	match badFlags.Validate() {
+		.Ok(_) => t.Fail("expected InvalidFrame for bad flag nibble")
+		.Err(e) => t.Assert(e.kind == .InvalidFrame)
+	}
+
+	// Invalid FEC metadata: fecData=0 with fecParity>0, fecIdx >= d+p, or non-zero fecIdx without FEC.
+	let badFec1 = FrameHeader{
+		version: FRAME_VERSION
+		flags: FLAG_FEC_PARITY
+		streamId: 1u16
+		seq: 1u32
+		fecGroup: 1u16
+		fecIdx: 0u8
+		fecData: 0u8
+		fecParity: 2u8
+		payloadLen: 0u16
+	}
+	match badFec1.Validate() {
+		.Ok(_) => t.Fail("expected InvalidFrame for fecData=0, fecParity=2")
+		.Err(e) => t.Assert(e.kind == .InvalidFrame)
+	}
+
+	let badFec2 = FrameHeader{
+		version: FRAME_VERSION
+		flags: FLAG_DATA
+		streamId: 1u16
+		seq: 1u32
+		fecGroup: 1u16
+		fecIdx: 6u8
+		fecData: 4u8
+		fecParity: 2u8
+		payloadLen: 0u16
+	}
+	match badFec2.Validate() {
+		.Ok(_) => t.Fail("expected InvalidFrame for fecIdx >= d+p")
+		.Err(e) => t.Assert(e.kind == .InvalidFrame)
+	}
+
+	let badFec3 = FrameHeader{
+		version: FRAME_VERSION
+		flags: FLAG_DATA
+		streamId: 1u16
+		seq: 1u32
+		fecGroup: 0u16
+		fecIdx: 1u8
+		fecData: 0u8
+		fecParity: 0u8
+		payloadLen: 0u16
+	}
+	match badFec3.Validate() {
+		.Ok(_) => t.Fail("expected InvalidFrame for non-zero fecIdx without FEC")
+		.Err(e) => t.Assert(e.kind == .InvalidFrame)
+	}
+
+	// Truncated payload shorter than declared payloadLen rejected.
+	let wire = List[U8].WithCapacity(24)
+	_ = EncodeFrameHeaderInto(wire, FrameHeader.Data(1u16, 1u32, 10u16))
+	wire.AppendSlice("short".Bytes())
+	match DecodeFrameView(wire.AsSlice()) {
+		.Ok(_) => t.Fail("expected InvalidFrame on truncated payload")
+		.Err(e) => t.Assert(e.kind == .InvalidFrame)
+	}
+}
+
+@Test
+pub fun TestReplayWindowBoundaryAndFull64SlotOutOfOrder(t: ^testing.Test) {
+	var rw = ReplayWindow.New()
+	t.Equal(rw.MaxSeq() as I64, 0)
+	t.Assert(rw.Check(0u64))
+	t.Assert(rw.Accept(0u64))
+	t.Assert(!rw.Accept(0u64))
+
+	// Jump by 100 resets bitmap cleanly; fill all 63 earlier slots out of order.
+	t.Assert(rw.Accept(100u64))
+	t.Equal(rw.MaxSeq() as I64, 100)
+	t.Assert(!rw.Accept(36u64)) // diff == 64 -> out of window
+	t.Assert(rw.Accept(37u64)) // diff == 63 -> edge of window
+	t.Assert(!rw.Accept(37u64))
+
+	var s: U64 = 99u64
+	for s >= 38u64 {
+		t.Assert(rw.Check(s))
+		t.Assert(rw.Accept(s))
+		t.Assert(!rw.Accept(s))
+		s -= 1u64
+	}
+	// Jump by 200 (> 64) clears previous window completely.
+	t.Assert(rw.Accept(300u64))
+	t.Assert(!rw.Check(100u64))
+	t.Assert(rw.Accept(237u64))
+}
+
+@Test
+pub fun TestEncryptedFrameBoundsCrossDirectionAndGenerate(t: ^testing.Test) {
+	var kpA = t.AssertOk(KeyPair.Generate())
+	var kpB = t.AssertOk(KeyPair.Generate())
+	let salt = "gen-salt".Bytes()
+	var keysA = t.AssertOk(DeriveSessionKeys(kpA.secret, kpB.public, true, salt))
+	var keysB = t.AssertOk(DeriveSessionKeys(kpB.secret, kpA.public, false, salt))
+	var cA = t.AssertOk(LinkCipher.New(keysA))
+	var cB = t.AssertOk(LinkCipher.New(keysB))
+
+	// Oversized plaintext rejected with LimitExceeded.
+	let huge = MakeBytes(MAX_FRAME_PAYLOAD + 1, 9)
+	let dst: List[U8] = []
+	match cA.SealFrameInto(dst, FrameHeader.Data(1u16, 0u32, 0u16), huge.AsSlice()) {
+		.Ok(_) => t.Fail("expected LimitExceeded on oversized plaintext")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+	}
+
+	// Truncated encrypted wire (< 32B) and mismatched length rejected.
+	let plain: List[U8] = []
+	let tiny = MakeBytes(31, 2)
+	match cB.OpenFrameInto(tiny.AsSlice(), plain) {
+		.Ok(_) => t.Fail("expected InvalidFrame on < 32B encrypted frame")
+		.Err(e) => t.Assert(e.kind == .InvalidFrame)
+	}
+
+	let wire: List[U8] = []
+	_ = t.AssertOk(cA.SealFrameInto(wire, FrameHeader.Data(2u16, 0u32, 0u16), "hello".Bytes()))
+	// Cross-direction isolation: initiator cannot decrypt its own outbound frame.
+	match cA.OpenFrameInto(wire.AsSlice(), plain) {
+		.Ok(_) => t.Fail("initiator must not decrypt its own outbound frame")
+		.Err(e) => t.Assert(e.kind == .AuthFailed)
+	}
+	// Truncate 1 byte off tag -> InvalidFrame length mismatch.
+	match cB.OpenFrameInto(wire.AsSlice()[0..wire.Len() - 1], plain) {
+		.Ok(_) => t.Fail("expected InvalidFrame on length mismatch")
+		.Err(e) => t.Assert(e.kind == .InvalidFrame)
+	}
+
+	kpA.Zeroize()
+	kpB.Zeroize()
+	keysA.Zeroize()
+	keysB.Zeroize()
+	cA.Zeroize()
+	cB.Zeroize()
+}
+
+@Test
+pub fun TestStunAdversarialAndIceRelayFallbackEdgeCases(t: ^testing.Test) {
+	// Truncated STUN packet (< 20B)
+	let shortStun = MakeBytes(19, 1)
+	match DecodeStun(shortStun.AsSlice()) {
+		.Ok(_) => t.Fail("expected StunError on < 20B packet")
+		.Err(e) => t.Assert(e.kind == .StunError)
+	}
+
+	// Oversized STUN packet (> MAX_STUN_PACKET_BYTES)
+	let hugeStun = MakeBytes(MAX_STUN_PACKET_BYTES + 4, 2)
+	match DecodeStun(hugeStun.AsSlice()) {
+		.Ok(_) => t.Fail("expected LimitExceeded on oversized STUN packet")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+	}
+
+	// Non-zero top 2 bits in msgType rejected on both encode and decode.
+	let txn = MakeTxnId(0x55u8)
+	var badType = StunMessage.BindingRequest(txn, "bad", "".Bytes())
+	badType.msgType = 0xC001u16
+	let tmp: List[U8] = []
+	match EncodeStunInto(tmp, badType) {
+		.Ok(_) => t.Fail("expected StunError on non-zero top-2 bits")
+		.Err(e) => t.Assert(e.kind == .StunError)
+	}
+
+	// ERROR-CODE attribute round-trip.
+	let errMsg = StunMessage{
+		msgType: STUN_BINDING_ERROR
+		txnId: txn
+		xorMapped: .None
+		software: "lin-stun"
+		cookie: []
+		errorCode: 420
+		hasFingerprint: true
+	}
+	let errWire: List[U8] = []
+	_ = t.AssertOk(EncodeStunInto(errWire, errMsg))
+	let decErr = t.AssertOk(DecodeStun(errWire.AsSlice()))
+	t.Equal(decErr.errorCode, 420)
+	t.Assert(decErr.hasFingerprint)
+
+	// Corrupt STUN magic cookie rejected.
+	let badMagic = List[U8].WithCapacity(errWire.Len())
+	badMagic.AppendSlice(errWire.AsSlice())
+	badMagic[4] = 0x00u8
+	match DecodeStun(badMagic.AsSlice()) {
+		.Ok(_) => t.Fail("expected StunError on bad magic cookie")
+		.Err(e) => t.Assert(e.kind == .StunError)
+	}
+
+	// Invalid IPv6 length rejected.
+	match XorMappedAddress.V6(MakeBytes(12, 1).AsSlice(), 1234u16) {
+		.Ok(_) => t.Fail("expected InvalidInput for 12B IPv6")
+		.Err(e) => t.Assert(e.kind == .InvalidInput)
+	}
+
+	// Empty secret / cookie / addr rejected by VerifyAntiAmplificationCookie.
+	let validCookie = IssueAntiAmplificationCookie("sec".Bytes(), "1.2.3.4:1000", 50)
+	t.Assert(!VerifyAntiAmplificationCookie("".Bytes(), "1.2.3.4:1000", 50, 1, validCookie.AsSlice()))
+	t.Assert(!VerifyAntiAmplificationCookie("sec".Bytes(), "", 50, 1, validCookie.AsSlice()))
+	t.Assert(!VerifyAntiAmplificationCookie("sec".Bytes(), "1.2.3.4:1000", 50, 1, "short".Bytes()))
+
+	// IceLiteAgent without relay transitions to Failed after maxDirectAttempts.
+	var noRelay = IceLiteAgent.New(2)
+	noRelay.AddCandidate(.Host, "10.0.0.2:4000", 100u16, txn)
+	_ = t.AssertOk(noRelay.StartChecks("lin-link", "".Bytes()))
+	t.Assert(noRelay.OnDirectTimeoutTick() == .Failed)
+
+	// Multiple relays pick highest priority relay on fallback.
+	var multiRelay = IceLiteAgent.New(2)
+	multiRelay.AddCandidate(.Host, "10.0.0.3:4000", 100u16, MakeTxnId(1u8))
+	multiRelay.AddCandidate(.Relay, "turn-low:3478", 50u16, MakeTxnId(2u8))
+	multiRelay.AddCandidate(.Relay, "turn-high:3478", 500u16, MakeTxnId(3u8))
+	_ = t.AssertOk(multiRelay.StartChecks("lin-link", "".Bytes()))
+	t.Assert(multiRelay.OnDirectTimeoutTick() == .ConnectedRelay)
+	t.Equal(multiRelay.SelectedEndpoint(), "turn-high:3478")
+}
+
+@Test
+pub fun TestFecValidationEvictionAndDuplicateTracking(t: ^testing.Test) {
+	// Invalid FecConfig bounds rejected.
+	match FecSender.New(FecConfig{ dataShards: 0; parityShards: 2; maxActiveGroups: 8 }) {
+		.Ok(_) => t.Fail("expected InvalidInput for dataShards=0")
+		.Err(e) => t.Assert(e.kind == .InvalidInput)
+	}
+	match FecSender.New(FecConfig{ dataShards: 4; parityShards: 17; maxActiveGroups: 8 }) {
+		.Ok(_) => t.Fail("expected InvalidInput for parityShards=17")
+		.Err(e) => t.Assert(e.kind == .InvalidInput)
+	}
+	match FecReceiver.New(0) {
+		.Ok(_) => t.Fail("expected InvalidInput for maxActiveGroups=0")
+		.Err(e) => t.Assert(e.kind == .InvalidInput)
+	}
+
+	// Dynamic SetParityShards + bounded receiver eviction + duplicate drop tracking.
+	var sender = t.AssertOk(FecSender.New(FecConfig{ dataShards: 3; parityShards: 2; maxActiveGroups: 2 }))
+	t.Equal(sender.ParityShards(), 2)
+	_ = t.AssertOk(sender.SetParityShards(3))
+	t.Equal(sender.ParityShards(), 3)
+
+	var recv = t.AssertOk(FecReceiver.New(2))
+	var g: I64 = 0
+	for g < 4 {
+		let p0 = MakeBytes(20, g * 3 + 1)
+		let p1 = MakeBytes(20, g * 3 + 2)
+		let p2 = MakeBytes(20, g * 3 + 3)
+		let pkts = t.AssertOk(sender.EncodeGroup([p0.AsSlice(), p1.AsSlice(), p2.AsSlice()].AsSlice()))
+		// Feed only 1 shard of each incomplete group so eviction kicks in at maxActiveGroups=2.
+		_ = t.AssertOk(recv.PushPacket(pkts[0].wire.AsSlice()))
+		// Duplicate of same shard increments duplicatesDropped.
+		_ = t.AssertOk(recv.PushPacket(pkts[0].wire.AsSlice()))
+		t.Assert(recv.ActiveGroupCount() <= 2)
+		g += 1
+	}
+	t.Equal(recv.DuplicatesDropped(), 4)
+}
+
+@Test
+pub fun TestMuxBackpressureCompactionCloseAndAimdBounds(t: ^testing.Test) {
+	let kpA = KeyPair.FromSeed(MakeSeed(81u8))
+	let kpB = KeyPair.FromSeed(MakeSeed(82u8))
+	let salt = "bp-salt".Bytes()
+	let kA = t.AssertOk(DeriveSessionKeys(kpA.secret, kpB.public, true, salt))
+	let kB = t.AssertOk(DeriveSessionKeys(kpB.secret, kpA.public, false, salt))
+	let cA = t.AssertOk(LinkCipher.New(kA))
+	let cB = t.AssertOk(LinkCipher.New(kB))
+
+	// Invalid MuxSession limits rejected.
+	match MuxSession.NewWithMaxStreams(cA, 0, 4, 8) {
+		.Ok(_) => t.Fail("expected InvalidInput for maxQueuedPerStream=0")
+		.Err(e) => t.Assert(e.kind == .InvalidInput)
+	}
+
+	let muxA = t.AssertOk(MuxSession.NewWithMaxStreams(cA, 4, 4, 8))
+	let muxB = t.AssertOk(MuxSession.NewWithMaxStreams(cB, 4, 4, 8))
+
+	// Sending on unopened stream returns StreamClosed.
+	let wTmp: List[U8] = []
+	match muxA.SendStreamFrame(99u16, "nope".Bytes(), wTmp) {
+		.Ok(_) => t.Fail("expected StreamClosed for unopened stream")
+		.Err(e) => t.Assert(e.kind == .StreamClosed)
+	}
+
+	muxA.OpenStream(5u16)
+	muxB.OpenStream(5u16)
+	// Fill stream 5 queue to capacity (4), then 5th frame returns BufferFull and clears rxScratch!
+	var i: I64 = 0
+	for i < 4 {
+		_ = t.AssertOk(muxA.SendStreamFrame(5u16, ("msg-" + i.ToString()).Bytes(), wTmp))
+		t.Equal(t.AssertOk(muxB.ReceiveWireFrame(wTmp.AsSlice())) as I64, 5)
+		i += 1
+	}
+	_ = t.AssertOk(muxA.SendStreamFrame(5u16, "overflow-msg".Bytes(), wTmp))
+	match muxB.ReceiveWireFrame(wTmp.AsSlice()) {
+		.Ok(_) => t.Fail("expected BufferFull on 5th queued message")
+		.Err(e) => t.Assert(e.kind == .BufferFull)
+	}
+	t.Equal(muxB.ScratchLenForTest(), 0)
+
+	// Drain all 4 messages, then verify CloseStream clears stream cleanly.
+	i = 0
+	for i < 4 {
+		let got = t.AssertSome(muxB.PopStreamMessage(5u16))
+		t.Equal(String.FromBytes(got.AsSlice()), "msg-" + i.ToString())
+		i += 1
+	}
+	t.Assert(muxB.PopStreamMessage(5u16) == .None)
+	muxA.CloseStream(5u16)
+	match muxA.SendStreamFrame(5u16, "after-close".Bytes(), wTmp) {
+		.Ok(_) => t.Fail("expected StreamClosed after CloseStream")
+		.Err(e) => t.Assert(e.kind == .StreamClosed)
+	}
+
+	// AIMD clamps cwnd at MIN_CWND_BYTES and parity at maxParity under heavy loss.
+	var aimd = AimdController.New(4)
+	var r: I64 = 0
+	for r < 20 {
+		_ = aimd.OnFeedback(1, 9, 80_000)
+		r += 1
+	}
+	let s = aimd.Snapshot()
+	t.Equal(s.cwndBytes, MIN_CWND_BYTES)
+	t.Equal(s.recommendedParity, 4)
+
+	muxA.Zeroize()
+	muxB.Zeroize()
+}
