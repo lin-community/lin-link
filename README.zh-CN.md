@@ -1,5 +1,7 @@
 # lin-link
 
+[English](README.md) | 简体中文
+
 面向 `Lin >= 0.22.0` 的纯 Lin 弱网打洞、端到端加密、自适应前向纠错（FEC）与多路复用 L3 核心库，服务于 `lin-bastion`（全端远控）、`iot-media-hub`（弱网直播连麦）、`p2p-sync` 与海洋卫星遥测。
 
 ## 核心模块

@@ -1,5 +1,7 @@
 # lin-link
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin weak-network transport, end-to-end encryption, adaptive FEC, and ICE-lite/STUN NAT traversal core for `Lin >= 0.22.0`. Designed as the shared L3 link kernel for `lin-bastion` (remote desktop), `iot-media-hub` (live streaming/RTC), `p2p-sync`, and maritime/satellite telemetry.
 
 ## Core Modules
