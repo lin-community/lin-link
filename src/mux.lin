@@ -248,15 +248,19 @@ def MuxSession {
 		self.lock.Lock()
 		defer self.lock.Unlock()
 		let st = self.state
-		(*st).rxScratch.Clear()
-		let hdr = try (*st).cipher.OpenFrameInto(wire, (*st).rxScratch)
+		let estPayload = if wire.Len() > FRAME_HEADER_LEN + AEAD_TAG_LEN {
+			wire.Len() - FRAME_HEADER_LEN - AEAD_TAG_LEN
+		} else {
+			0
+		}
+		let msg = List[U8].WithCapacity(estPayload)
+		let hdr = try (*st).cipher.OpenFrameInto(wire, msg)
 		let key = hdr.streamId as I64
 		var slot = match (*st).streams.Get(key) {
 			.Some(s) => s
 			.None => {
 				if (*st).streams.Len() >= (*st).maxStreams {
-					crypto.Zeroize((*st).rxScratch.AsSlice())
-					(*st).rxScratch.Clear()
+					crypto.Zeroize(msg.AsSlice())
 					return .Err(LinkError.New(.LimitExceeded, "MuxSession maxStreams limit exceeded"))
 				}
 				StreamSlot{
@@ -269,18 +273,14 @@ def MuxSession {
 			}
 		}
 		if !slot.open {
-			crypto.Zeroize((*st).rxScratch.AsSlice())
-			(*st).rxScratch.Clear()
+			crypto.Zeroize(msg.AsSlice())
 			return .Err(LinkError.New(.StreamClosed, "inbound frame for closed stream"))
 		}
 		let queued = slot.queue.Len() - slot.readCursor
 		if queued >= (*st).maxQueuedPerStream {
-			crypto.Zeroize((*st).rxScratch.AsSlice())
-			(*st).rxScratch.Clear()
+			crypto.Zeroize(msg.AsSlice())
 			return .Err(LinkError.New(.BufferFull, "stream inbound queue full"))
 		}
-		let msg = List[U8].WithCapacity((*st).rxScratch.Len())
-		msg.AppendSlice((*st).rxScratch.AsSlice())
 		slot.queue.Push(msg)
 		slot.rxBytes += msg.Len()
 		(*st).streams.Set(key, slot)

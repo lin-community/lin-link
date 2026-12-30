@@ -110,7 +110,7 @@ struct FecGroupSlot {
 	totalData: I64
 	totalParity: I64
 	isRs: Bool
-	seenMask: List[Bool]
+	seenBits: U64
 	packets: List[List[U8]]
 	arrivalOrder: I64
 }
@@ -122,6 +122,7 @@ pub struct FecReceiver {
 	groups: Map[I64, FecGroupSlot]
 	completed: Map[I64, Bool]
 	completedOrder: List[I64]
+	completedHead: I64 = 0
 	arrivalCounter: I64
 	recoveredGroups: I64
 	duplicatesDropped: I64
@@ -136,7 +137,8 @@ def FecReceiver {
 			maxActiveGroups: maxActiveGroups
 			groups: [:]
 			completed: [:]
-			completedOrder: []
+			completedOrder: List[I64].WithCapacity(maxActiveGroups * 4)
+			completedHead: 0
 			arrivalCounter: 0
 			recoveredGroups: 0
 			duplicatesDropped: 0
@@ -146,15 +148,10 @@ def FecReceiver {
 	fun EvictOldestGroup(var self) {
 		var oldestKey: I64 = -1
 		var oldestSeq: I64 = 0x7FFFFFFFFFFFFFFF
-		for k in self.groups.Keys() {
-			match self.groups.Get(k) {
-				.Some(slot) => {
-					if slot.arrivalOrder < oldestSeq {
-						oldestSeq = slot.arrivalOrder
-						oldestKey = k
-					}
-				}
-				.None => {}
+		for k, slot in self.groups {
+			if slot.arrivalOrder < oldestSeq {
+				oldestSeq = slot.arrivalOrder
+				oldestKey = k
 			}
 		}
 		if oldestKey >= 0 {
@@ -164,19 +161,16 @@ def FecReceiver {
 
 	fun MarkCompleted(var self, gidKey: I64) {
 		self.completed.Set(gidKey, true)
-		self.completedOrder.Push(gidKey)
-		// Keep completed-group deduplication ring bounded to 4 * maxActiveGroups.
+		// Keep completed-group deduplication ring bounded to 4 * maxActiveGroups in O(1).
 		let cap = self.maxActiveGroups * 4
-		if self.completedOrder.Len() > cap {
-			let victim = self.completedOrder[0]
+		if self.completedOrder.Len() < cap {
+			self.completedOrder.Push(gidKey)
+		} else {
+			let victim = self.completedOrder[self.completedHead]
 			_ = self.completed.Delete(victim)
-			let next = List[I64].WithCapacity(self.completedOrder.Len() - 1)
-			var i: I64 = 1
-			for i < self.completedOrder.Len() {
-				next.Push(self.completedOrder[i])
-				i += 1
-			}
-			self.completedOrder = next
+			self.completedOrder[self.completedHead] = gidKey
+			let nextHead = self.completedHead + 1
+			self.completedHead = if nextHead >= cap { 0 } else { nextHead }
 		}
 	}
 
@@ -201,7 +195,7 @@ def FecReceiver {
 		}
 		let isRs = hdr.magic == erasure.FEC_MAGIC_RS
 
-		let slot = match self.groups.Get(gidKey) {
+		var slot = match self.groups.Get(gidKey) {
 			.Some(existing) => {
 				if existing.totalData != totalData || existing.totalParity != totalParity || existing.isRs != isRs {
 					return .Err(LinkError.New(.FecError, "conflicting FEC group metadata"))
@@ -213,29 +207,24 @@ def FecReceiver {
 					self.EvictOldestGroup()
 				}
 				self.arrivalCounter += 1
-				let seen = List[Bool].WithCapacity(total)
-				var s: I64 = 0
-				for s < total {
-					seen.Push(false)
-					s += 1
-				}
 				FecGroupSlot{
 					groupId: hdr.groupId
 					totalData: totalData
 					totalParity: totalParity
 					isRs: isRs
-					seenMask: seen
+					seenBits: 0u64
 					packets: List[List[U8]].WithCapacity(totalData)
 					arrivalOrder: self.arrivalCounter
 				}
 			}
 		}
 
-		if slot.seenMask[idx] {
+		let bit = 1u64 << (idx as U64)
+		if (slot.seenBits & bit) != 0u64 {
 			self.duplicatesDropped += 1
 			return .Ok(.None)
 		}
-		slot.seenMask[idx] = true
+		slot.seenBits = slot.seenBits | bit
 		let owned = List[U8].WithCapacity(pkt.Len())
 		owned.AppendSlice(pkt)
 		slot.packets.Push(owned)

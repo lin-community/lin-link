@@ -23,6 +23,7 @@ pub struct ReplayWindow {
 
 def ReplayWindow {
 	/// Creates an empty replay window.
+	@Inline
 	@NoGC
 	pub fun New() -> ReplayWindow {
 		ReplayWindow{ maxSeq: 0u64; bitmap: 0u64; initialized: false }
@@ -30,6 +31,7 @@ def ReplayWindow {
 
 	/// Returns `true` if `seq` is fresh (not a duplicate and not older than the 64-slot window)
 	/// without mutating window state. Call before AEAD decryption.
+	@Inline
 	@NoGC
 	pub fun Check(self, seq: U64) -> Bool {
 		if !self.initialized {
@@ -47,6 +49,7 @@ def ReplayWindow {
 	}
 
 	/// Atomically validates and records `seq` in the window. Call ONLY after AEAD authentication succeeds.
+	@Inline
 	@NoGC
 	pub fun Accept(var self, seq: U64) -> Bool {
 		if !self.initialized {
@@ -78,6 +81,7 @@ def ReplayWindow {
 	}
 
 	/// Returns the highest accepted sequence number (`0` when uninitialized).
+	@Inline
 	@NoGC
 	pub fun MaxSeq(self) -> U64 {
 		self.maxSeq
@@ -214,22 +218,15 @@ pub fun DeriveSessionKeys(
 	}
 }
 
+@Inline
 @NoGC
 fun BuildNonce(prefix: Array[U8, 4], seq: U64) -> Array[U8, 12] {
-	var nonce: Array[U8, 12] = Array.Zero()
-	nonce[0] = prefix[0]
-	nonce[1] = prefix[1]
-	nonce[2] = prefix[2]
-	nonce[3] = prefix[3]
-	nonce[4] = ((seq >> 56u64) & 0xFFu64) as U8
-	nonce[5] = ((seq >> 48u64) & 0xFFu64) as U8
-	nonce[6] = ((seq >> 40u64) & 0xFFu64) as U8
-	nonce[7] = ((seq >> 32u64) & 0xFFu64) as U8
-	nonce[8] = ((seq >> 24u64) & 0xFFu64) as U8
-	nonce[9] = ((seq >> 16u64) & 0xFFu64) as U8
-	nonce[10] = ((seq >> 8u64) & 0xFFu64) as U8
-	nonce[11] = (seq & 0xFFu64) as U8
-	nonce
+	[
+		prefix[0], prefix[1], prefix[2], prefix[3], ((seq >> 56u64) & 0xFFu64) as U8,
+		((seq >> 48u64) & 0xFFu64) as U8, ((seq >> 40u64) & 0xFFu64) as U8,
+		((seq >> 32u64) & 0xFFu64) as U8, ((seq >> 24u64) & 0xFFu64) as U8,
+		((seq >> 16u64) & 0xFFu64) as U8, ((seq >> 8u64) & 0xFFu64) as U8, (seq & 0xFFu64) as U8,
+	]
 }
 
 /// Stateful AES-256-GCM frame sealer/opener with monotonic sequence nonces and 64-bit ReplayWindow.

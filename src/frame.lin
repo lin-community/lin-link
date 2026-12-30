@@ -73,6 +73,7 @@ def FrameHeader {
 	}
 
 	/// Validates header version, flags, payloadLen budget, and FEC shard index consistency.
+	@Inline
 	pub fun Validate(self) -> Unit ! LinkError {
 		if self.version != FRAME_VERSION {
 			return .Err(LinkError.New(.InvalidFrame, "unsupported frame version"))
@@ -104,23 +105,33 @@ pub struct FrameView {
 }
 
 /// Encodes a validated 16-byte `FrameHeader` into `dst`.
+@Inline
 pub fun EncodeFrameHeaderInto(dst: List[U8], hdr: FrameHeader) -> Unit ! LinkError {
 	try hdr.Validate()
-	dst.Reserve(FRAME_HEADER_LEN)
-	dst.Push(FRAME_MAGIC_0)
-	dst.Push(FRAME_MAGIC_1)
-	dst.Push(((hdr.version & 0x0Fu8) << 4u8) | (hdr.flags & 0x0Fu8))
-	AppendU16BE(dst, hdr.streamId)
-	AppendU32BE(dst, hdr.seq)
-	AppendU16BE(dst, hdr.fecGroup)
-	dst.Push(hdr.fecIdx)
-	dst.Push(hdr.fecData)
-	dst.Push(hdr.fecParity)
-	AppendU16BE(dst, hdr.payloadLen)
+	let buf: Array[U8, 16] = [
+		FRAME_MAGIC_0,
+		FRAME_MAGIC_1,
+		((hdr.version & 0x0Fu8) << 4u8) | (hdr.flags & 0x0Fu8),
+		((hdr.streamId >> 8u16) & 0xFFu16) as U8,
+		(hdr.streamId & 0xFFu16) as U8,
+		((hdr.seq >> 24u32) & 0xFFu32) as U8,
+		((hdr.seq >> 16u32) & 0xFFu32) as U8,
+		((hdr.seq >> 8u32) & 0xFFu32) as U8,
+		(hdr.seq & 0xFFu32) as U8,
+		((hdr.fecGroup >> 8u16) & 0xFFu16) as U8,
+		(hdr.fecGroup & 0xFFu16) as U8,
+		hdr.fecIdx,
+		hdr.fecData,
+		hdr.fecParity,
+		((hdr.payloadLen >> 8u16) & 0xFFu16) as U8,
+		(hdr.payloadLen & 0xFFu16) as U8,
+	]
+	dst.AppendSlice(buf.AsSlice())
 	.Ok(.())
 }
 
 /// Parses and validates a 16-byte `FrameHeader` from `raw[0..16]` using overflow-safe bounds.
+@Inline
 pub fun DecodeFrameHeader(raw: Slice[U8]) -> FrameHeader ! LinkError {
 	if raw.Len() < FRAME_HEADER_LEN {
 		return .Err(LinkError.New(.InvalidFrame, "frame truncated before 16-byte header"))
@@ -146,6 +157,7 @@ pub fun DecodeFrameHeader(raw: Slice[U8]) -> FrameHeader ! LinkError {
 
 /// Decodes a plaintext frame (`[header:16][payload:payloadLen]`) as a zero-copy `FrameView`,
 /// rejecting truncated frames and trailing bytes.
+@Inline
 pub fun DecodeFrameView(raw: Slice[U8]) -> FrameView ! LinkError {
 	let hdr = try DecodeFrameHeader(raw)
 	let rem = raw.Len() - FRAME_HEADER_LEN

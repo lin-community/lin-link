@@ -20,15 +20,15 @@ Pure-Lin weak-network transport, end-to-end encryption, adaptive FEC, and ICE-li
 - **HoL-Free Multi-Stream Mux & AIMD Controller (`src/mux.lin`)**:
   - Independent bounded per-`streamId` receive queues (`MuxSession`, `--race` thread-safe) eliminating cross-stream head-of-line blocking, paired with RFC 6298 RTT smoothing, integer AIMD congestion control, and automatic adaptive `parityShards` escalation under packet loss.
 
-## Benchmarks (`lin bench --samples 5`, `aarch64-macos`)
+## Benchmarks (`lin bench --opt speed --samples 5 --time 200ms .`, `Lin 0.22.0-rc.1`, `aarch64-macos`)
 
-| Benchmark | Median | Throughput | B/op | allocs/op |
-|---|---:|---:|---:|---:|
-| `BenchFrameSealOpen1KB` | `1.4 us` | `690.8 MB/s` | `0 B` | `0` |
-| `BenchFrameSealOpen16KB` | `6.6 us` | `2.33 GB/s` | `0 B` | `0` |
-| `BenchFecGroup10_4Recover` (10×1KB, 4 lost) | `185.4 us` | `52.7 MB/s` | `29.5 KB` | `60` |
-| `BenchStunEncodeDecode` | `1.4 us` | — | `127 B` | `4` |
-| `BenchReplayWindowCheck` | `5.2 ns` | — | `0 B` | `0` |
+| Benchmark | `0.1.1` | `0.1.2` | Speedup | Throughput (`0.1.2`) | B/op | allocs/op |
+|---|---:|---:|---:|---:|---:|---:|
+| `BenchFrameSealOpen1KB` | `1.7 us` | `1.3 us` | `1.31x` | `745.9 MB/s` | `0 B` | `0` |
+| `BenchFrameSealOpen16KB` | `7.8 us` | `6.6 us` | `1.18x` | `2.32 GB/s` | `0 B` | `0` |
+| `BenchFecGroup10_4Recover` (10×1KB, 4 lost) | `263.8 us` | `197.7 us` | `1.33x` | `49.4 MB/s` | `29.5 KB` | `60` |
+| `BenchStunEncodeDecode` | `1.8 us` | `1.4 us` | `1.29x` | — | `130 B` | `4` |
+| `BenchReplayWindowCheck` | `9.7 ns` | `6.6 ns` | `1.47x` | — | `0 B` | `0` |
 
 ## License
 

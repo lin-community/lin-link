@@ -115,17 +115,25 @@ def StunMessage {
 	}
 }
 
+const STUN_MAGIC_BYTES: Array[U8, 4] = [0x21u8, 0x12u8, 0xA4u8, 0x42u8]
+const STUN_ZERO_PAD: Array[U8, 4] = [0u8, 0u8, 0u8, 0u8]
+
+@Inline
 fun AppendStunAttr(dst: List[U8], attrType: U16, val: Slice[U8]) {
-	AppendU16BE(dst, attrType)
-	AppendU16BE(dst, val.Len() as U16)
-	if val.Len() > 0 {
+	let n = val.Len()
+	let hdr: Array[U8, 4] = [
+		((attrType >> 8u16) & 0xFFu16) as U8,
+		(attrType & 0xFFu16) as U8,
+		((n >> 8) & 0xFF) as U8,
+		(n & 0xFF) as U8,
+	]
+	dst.AppendSlice(hdr.AsSlice())
+	if n > 0 {
 		dst.AppendSlice(val)
 	}
-	let pad = (4 - val.Len() % 4) % 4
-	var p: I64 = 0
-	for p < pad {
-		dst.Push(0u8)
-		p += 1
+	let pad = 4 - (n & 3) & 3
+	if pad > 0 {
+		dst.AppendSlice(STUN_ZERO_PAD.AsSlice()[0..pad])
 	}
 }
 
@@ -138,28 +146,36 @@ pub fun EncodeStunInto(dst: List[U8], msg: StunMessage) -> Unit ! LinkError {
 	}
 	let start = dst.Len()
 	dst.Reserve(64)
-	AppendU16BE(dst, msg.msgType)
-	AppendU16BE(dst, 0u16) // placeholder length
-	AppendU32BE(dst, STUN_MAGIC_COOKIE)
+	let header8: Array[U8, 8] = [
+		((msg.msgType >> 8u16) & 0xFFu16) as U8,
+		(msg.msgType & 0xFFu16) as U8,
+		0u8,
+		0u8,
+		0x21u8,
+		0x12u8,
+		0xA4u8,
+		0x42u8,
+	]
+	dst.AppendSlice(header8.AsSlice())
 	dst.AppendSlice(msg.txnId.AsSlice())
 
 	if let .Some(addr) = msg.xorMapped {
 		let xPort = addr.port ^ ((STUN_MAGIC_COOKIE >> 16u32) as U16)
-		let magicBytes: Array[U8, 4] = [0x21u8, 0x12u8, 0xA4u8, 0x42u8]
 		match addr.family {
 			.IPv4 => {
 				if addr.ipBytes.Len() != 4 {
 					return .Err(LinkError.New(.StunError, "IPv4 XOR-MAPPED-ADDRESS requires 4 bytes"))
 				}
-				var attr: Array[U8, 8] = Array.Zero()
-				attr[1] = 0x01u8
-				attr[2] = ((xPort >> 8u16) & 0xFFu16) as U8
-				attr[3] = (xPort & 0xFFu16) as U8
-				var i: I64 = 0
-				for i < 4 {
-					attr[4 + i] = addr.ipBytes[i] ^ magicBytes[i]
-					i += 1
-				}
+				let attr: Array[U8, 8] = [
+					0u8,
+					0x01u8,
+					((xPort >> 8u16) & 0xFFu16) as U8,
+					(xPort & 0xFFu16) as U8,
+					addr.ipBytes[0] ^ STUN_MAGIC_BYTES[0],
+					addr.ipBytes[1] ^ STUN_MAGIC_BYTES[1],
+					addr.ipBytes[2] ^ STUN_MAGIC_BYTES[2],
+					addr.ipBytes[3] ^ STUN_MAGIC_BYTES[3],
+				]
 				AppendStunAttr(dst, STUN_ATTR_XOR_MAPPED_ADDRESS, attr.AsSlice())
 			}
 			.IPv6 => {
@@ -170,12 +186,11 @@ pub fun EncodeStunInto(dst: List[U8], msg: StunMessage) -> Unit ! LinkError {
 				attr[1] = 0x02u8
 				attr[2] = ((xPort >> 8u16) & 0xFFu16) as U8
 				attr[3] = (xPort & 0xFFu16) as U8
+				attr[4] = addr.ipBytes[0] ^ STUN_MAGIC_BYTES[0]
+				attr[5] = addr.ipBytes[1] ^ STUN_MAGIC_BYTES[1]
+				attr[6] = addr.ipBytes[2] ^ STUN_MAGIC_BYTES[2]
+				attr[7] = addr.ipBytes[3] ^ STUN_MAGIC_BYTES[3]
 				var i: I64 = 0
-				for i < 4 {
-					attr[4 + i] = addr.ipBytes[i] ^ magicBytes[i]
-					i += 1
-				}
-				i = 0
 				for i < 12 {
 					attr[8 + i] = addr.ipBytes[4 + i] ^ msg.txnId[i]
 					i += 1
@@ -202,7 +217,7 @@ pub fun EncodeStunInto(dst: List[U8], msg: StunMessage) -> Unit ! LinkError {
 	if msg.errorCode > 0 {
 		let cls = msg.errorCode / 100 & 0x07
 		let num = msg.errorCode % 100
-		let attr: List[U8] = [0u8, 0u8, cls as U8, num as U8]
+		let attr: Array[U8, 4] = [0u8, 0u8, cls as U8, num as U8]
 		AppendStunAttr(dst, STUN_ATTR_ERROR_CODE, attr.AsSlice())
 	}
 
@@ -215,12 +230,17 @@ pub fun EncodeStunInto(dst: List[U8], msg: StunMessage) -> Unit ! LinkError {
 		}
 		WriteU16BE(dst, start + 2, bodyLenWithFp as U16)
 		let fp = hash.Crc32(dst.AsSlice()[start..dst.Len()]) ^ STUN_FINGERPRINT_XOR
-		var fpVal: Array[U8, 4] = Array.Zero()
-		fpVal[0] = ((fp >> 24u32) & 0xFFu32) as U8
-		fpVal[1] = ((fp >> 16u32) & 0xFFu32) as U8
-		fpVal[2] = ((fp >> 8u32) & 0xFFu32) as U8
-		fpVal[3] = (fp & 0xFFu32) as U8
-		AppendStunAttr(dst, STUN_ATTR_FINGERPRINT, fpVal.AsSlice())
+		let fpAttr: Array[U8, 8] = [
+			((STUN_ATTR_FINGERPRINT >> 8u16) & 0xFFu16) as U8,
+			(STUN_ATTR_FINGERPRINT & 0xFFu16) as U8,
+			0u8,
+			4u8,
+			((fp >> 24u32) & 0xFFu32) as U8,
+			((fp >> 16u32) & 0xFFu32) as U8,
+			((fp >> 8u32) & 0xFFu32) as U8,
+			(fp & 0xFFu32) as U8,
+		]
+		dst.AppendSlice(fpAttr.AsSlice())
 	} else {
 		let bodyLen = dst.Len() - start - STUN_HEADER_LEN
 		if bodyLen > MAX_STUN_PACKET_BYTES {
@@ -256,12 +276,10 @@ pub fun DecodeStun(raw: Slice[U8]) -> StunMessage ! LinkError {
 	if magic != STUN_MAGIC_COOKIE {
 		return .Err(LinkError.New(.StunError, "invalid STUN magic cookie"))
 	}
-	var txnId: Array[U8, 12] = Array.Zero()
-	var i: I64 = 0
-	for i < 12 {
-		txnId[i] = raw[8 + i]
-		i += 1
-	}
+	let txnId: Array[U8, 12] = [
+		raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15], raw[16], raw[17],
+		raw[18], raw[19],
+	]
 
 	var xorMapped: ?XorMappedAddress = .None
 	var software = ""
@@ -269,7 +287,6 @@ pub fun DecodeStun(raw: Slice[U8]) -> StunMessage ! LinkError {
 	var errorCode: I64 = 0
 	var hasFingerprint = false
 
-	let magicBytes: Array[U8, 4] = [0x21u8, 0x12u8, 0xA4u8, 0x42u8]
 	var pos: I64 = STUN_HEADER_LEN
 	for pos < total {
 		if total - pos < 4 {
@@ -294,28 +311,29 @@ pub fun DecodeStun(raw: Slice[U8]) -> StunMessage ! LinkError {
 				if attrLen != 8 {
 					return .Err(LinkError.New(.StunError, "IPv4 XOR-MAPPED-ADDRESS must be 8 bytes"))
 				}
+				let ip4: Array[U8, 4] = [
+					val[4] ^ STUN_MAGIC_BYTES[0], val[5] ^ STUN_MAGIC_BYTES[1],
+					val[6] ^ STUN_MAGIC_BYTES[2], val[7] ^ STUN_MAGIC_BYTES[3],
+				]
 				let ip = List[U8].WithCapacity(4)
-				var j: I64 = 0
-				for j < 4 {
-					ip.Push(val[4 + j] ^ magicBytes[j])
-					j += 1
-				}
+				ip.AppendSlice(ip4.AsSlice())
 				xorMapped = .Some(XorMappedAddress{ family: .IPv4; port: xPort; ipBytes: ip })
 			} else if fam == 0x02u8 {
 				if attrLen != 20 {
 					return .Err(LinkError.New(.StunError, "IPv6 XOR-MAPPED-ADDRESS must be 20 bytes"))
 				}
-				let ip = List[U8].WithCapacity(16)
+				var ip16: Array[U8, 16] = Array.Zero()
+				ip16[0] = val[4] ^ STUN_MAGIC_BYTES[0]
+				ip16[1] = val[5] ^ STUN_MAGIC_BYTES[1]
+				ip16[2] = val[6] ^ STUN_MAGIC_BYTES[2]
+				ip16[3] = val[7] ^ STUN_MAGIC_BYTES[3]
 				var j: I64 = 0
-				for j < 4 {
-					ip.Push(val[4 + j] ^ magicBytes[j])
-					j += 1
-				}
-				j = 0
 				for j < 12 {
-					ip.Push(val[8 + j] ^ txnId[j])
+					ip16[4 + j] = val[8 + j] ^ txnId[j]
 					j += 1
 				}
+				let ip = List[U8].WithCapacity(16)
+				ip.AppendSlice(ip16.AsSlice())
 				xorMapped = .Some(XorMappedAddress{ family: .IPv6; port: xPort; ipBytes: ip })
 			} else {
 				return .Err(LinkError.New(.StunError, "unsupported XOR-MAPPED-ADDRESS family"))

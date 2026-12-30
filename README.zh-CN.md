@@ -19,15 +19,15 @@
 - **无队头阻塞多路复用与 AIMD 拥塞控制（`src/mux.lin`）**：
   - 按 `streamId` 隔离有界接收队列（`MuxSession`，`--race` 并发安全），结合 RFC 6298 RTT 平滑、整数 AIMD 拥塞窗口与按丢包率自动升降的 `parityShards` 推荐。
 
-## 实测基准（`lin bench --samples 5`，`aarch64-macos`）
+## 实测基准（`lin bench --opt speed --samples 5 --time 200ms .`，`Lin 0.22.0-rc.1`，`aarch64-macos`）
 
-| 基准项 | 中位数 | 吞吐 | B/op | allocs/op |
-|---|---:|---:|---:|---:|
-| `BenchFrameSealOpen1KB` | `1.4 us` | `690.8 MB/s` | `0 B` | `0` |
-| `BenchFrameSealOpen16KB` | `6.6 us` | `2.33 GB/s` | `0 B` | `0` |
-| `BenchFecGroup10_4Recover`（10×1KB 丢 4 片） | `185.4 us` | `52.7 MB/s` | `29.5 KB` | `60` |
-| `BenchStunEncodeDecode` | `1.4 us` | — | `127 B` | `4` |
-| `BenchReplayWindowCheck` | `5.2 ns` | — | `0 B` | `0` |
+| 基准项 | `0.1.1` | `0.1.2` | 加速比 | 吞吐（`0.1.2`） | B/op | allocs/op |
+|---|---:|---:|---:|---:|---:|---:|
+| `BenchFrameSealOpen1KB` | `1.7 us` | `1.3 us` | `1.31x` | `745.9 MB/s` | `0 B` | `0` |
+| `BenchFrameSealOpen16KB` | `7.8 us` | `6.6 us` | `1.18x` | `2.32 GB/s` | `0 B` | `0` |
+| `BenchFecGroup10_4Recover`（10×1KB 丢 4 片） | `263.8 us` | `197.7 us` | `1.33x` | `49.4 MB/s` | `29.5 KB` | `60` |
+| `BenchStunEncodeDecode` | `1.8 us` | `1.4 us` | `1.29x` | — | `130 B` | `4` |
+| `BenchReplayWindowCheck` | `9.7 ns` | `6.6 ns` | `1.47x` | — | `0 B` | `0` |
 
 ## 许可证
 
