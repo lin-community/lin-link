@@ -1,5 +1,7 @@
 //! Shared error types, portable concurrency lock, and overflow-safe big-endian helpers for `lin-link`.
 
+import core.atomic
+
 /// Structured error categories for `lin-link`.
 pub enum LinkErrorKind {
 	InvalidInput
@@ -38,6 +40,7 @@ pub struct LinkError {
 }
 
 def LinkError {
+	@Cold
 	pub fun New(kind: LinkErrorKind, message: String) -> LinkError {
 		LinkError{ kind: kind; message: message }
 	}
@@ -111,25 +114,32 @@ pub fun WriteU16BE(dst: List[U8], off: I64, v: U16) {
 
 @When(BuildTarget.HAS_THREADS)
 struct LinkLock {
-	ch: Channel[Bool]
+	count: ^atomic.I64
+	sem: Channel[Bool]
 }
 
 @When(BuildTarget.HAS_THREADS)
 def LinkLock {
 	fun New() -> LinkLock {
-		let ch: Channel[Bool] = Channel[Bool].New(1)
-		_ = ch.TrySend(true)
-		LinkLock{ ch: ch }
+		LinkLock{ count: box atomic.I64.New(1); sem: Channel[Bool].New(1) }
 	}
 
+	@Inline
 	fun Lock(self) {
-		let ch = self.ch
-		_ = <-ch
+		if self.count.FetchSub(1) > 0 {
+			return
+		}
+		let sem = self.sem
+		_ = <-sem
 	}
 
+	@Inline
 	fun Unlock(self) {
-		let ch = self.ch
-		_ = ch.TrySend(true)
+		if self.count.FetchAdd(1) >= 0 {
+			return
+		}
+		let sem = self.sem
+		_ = sem <- true
 	}
 }
 

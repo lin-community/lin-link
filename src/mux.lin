@@ -333,13 +333,11 @@ def MuxSession {
 		(*st).cipher.Zeroize()
 		crypto.Zeroize((*st).rxScratch.AsSlice())
 		(*st).rxScratch.Clear()
-		for k in (*st).streams.Keys() {
-			if let .Some(slot) = (*st).streams.Get(k) {
-				var i: I64 = 0
-				for i < slot.queue.Len() {
-					crypto.Zeroize(slot.queue[i].AsSlice())
-					i += 1
-				}
+		for _, slot in (*st).streams {
+			var i: I64 = 0
+			for i < slot.queue.Len() {
+				crypto.Zeroize(slot.queue[i].AsSlice())
+				i += 1
 			}
 		}
 		(*st).streams = [:]

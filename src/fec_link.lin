@@ -145,6 +145,7 @@ def FecReceiver {
 		})
 	}
 
+	@Cold
 	fun EvictOldestGroup(var self) {
 		var oldestKey: I64 = -1
 		var oldestSeq: I64 = 0x7FFFFFFFFFFFFFFF

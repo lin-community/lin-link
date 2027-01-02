@@ -266,7 +266,7 @@ pub fun DecodeStun(raw: Slice[U8]) -> StunMessage ! LinkError {
 		return .Err(LinkError.New(.StunError, "invalid STUN top-2 header bits"))
 	}
 	let msgLen = ReadU16BE(raw, 2) as I64
-	if msgLen % 4 != 0 {
+	if (msgLen & 3) != 0 {
 		return .Err(LinkError.New(.StunError, "STUN message length must be 4-byte aligned"))
 	}
 	if total - STUN_HEADER_LEN != msgLen {
