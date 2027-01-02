@@ -1,0 +1,590 @@
+//! S-tier permanent negative, security, boundary, timeout, half-close, and concurrent
+//! multi-worker parity tests for `lin-link`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import std.testing
+
+fun SecSeed(tag: U8) -> Array[U8, 32] {
+	var s: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		s[i] = i as U8 * 13u8 + tag
+		i += 1
+	}
+	s
+}
+
+fun SecPayload(len: I64, seed: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(len)
+	var i: I64 = 0
+	for i < len {
+		out.Push((i * 53 + seed * 29 + 11 & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+fun SecBytesEq(a: Slice[U8], b: Slice[U8]) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun SecTxn(tag: U8) -> Array[U8, 12] {
+	var id: Array[U8, 12] = Array.Zero()
+	var i: I64 = 0
+	for i < 12 {
+		id[i] = tag ^ i as U8 * 9u8 + 3u8
+		i += 1
+	}
+	id
+}
+
+struct CipherPair {
+	a: LinkCipher
+	b: LinkCipher
+}
+
+fun NewCipherPair(seedA: U8, seedB: U8, salt: Slice[U8]) -> CipherPair ! LinkError {
+	let kpA = KeyPair.FromSeed(SecSeed(seedA))
+	let kpB = KeyPair.FromSeed(SecSeed(seedB))
+	let kA = try DeriveSessionKeys(kpA.secret, kpB.public, true, salt)
+	let kB = try DeriveSessionKeys(kpB.secret, kpA.public, false, salt)
+	let cA = try LinkCipher.New(kA)
+	let cB = try LinkCipher.New(kB)
+	.Ok(CipherPair{ a: cA; b: cB })
+}
+
+@Test
+pub fun TestSecCorruptedAndTruncatedFramesAndHeaders(t: ^testing.Test) {
+	// Every truncation length from 0..15 must fail cleanly with InvalidFrame.
+	let validWire = List[U8].WithCapacity(32)
+	_ = t.AssertOk(EncodeFrameHeaderInto(validWire, FrameHeader.Data(42u16, 7u32, 8u16)))
+	validWire.AppendSlice("12345678".Bytes())
+	var cut: I64 = 0
+	for cut < FRAME_HEADER_LEN {
+		match DecodeFrameHeader(validWire.AsSlice()[0..cut]) {
+			.Ok(_) => t.Fail("expected InvalidFrame for header len=" + cut.ToString())
+			.Err(e) => t.Assert(e.kind == .InvalidFrame)
+		}
+		cut += 1
+	}
+	// Every payload truncation 16..23 must fail with InvalidFrame.
+	cut = FRAME_HEADER_LEN
+	for cut < validWire.Len() {
+		match DecodeFrameView(validWire.AsSlice()[0..cut]) {
+			.Ok(_) => t.Fail("expected InvalidFrame for truncated payload len=" + cut.ToString())
+			.Err(e) => t.Assert(e.kind == .InvalidFrame)
+		}
+		cut += 1
+	}
+
+	// Bad magic byte 0, bad magic byte 1, bad version 0, bad version 15.
+	let bad0 = List[U8].WithCapacity(16)
+	bad0.AppendSlice(validWire.AsSlice()[0..16])
+	bad0[0] = b'M'
+	match DecodeFrameHeader(bad0.AsSlice()) {
+		.Ok(_) => t.Fail("expected InvalidFrame for bad magic[0]")
+		.Err(e) => t.Assert(e.kind == .InvalidFrame)
+	}
+	let bad1 = List[U8].WithCapacity(16)
+	bad1.AppendSlice(validWire.AsSlice()[0..16])
+	bad1[1] = b'X'
+	match DecodeFrameHeader(bad1.AsSlice()) {
+		.Ok(_) => t.Fail("expected InvalidFrame for bad magic[1]")
+		.Err(e) => t.Assert(e.kind == .InvalidFrame)
+	}
+	let badVer0 = List[U8].WithCapacity(16)
+	badVer0.AppendSlice(validWire.AsSlice()[0..16])
+	badVer0[2] = FLAG_DATA
+	match DecodeFrameHeader(badVer0.AsSlice()) {
+		.Ok(_) => t.Fail("expected InvalidFrame for version=0")
+		.Err(e) => t.Assert(e.kind == .InvalidFrame)
+	}
+	let badVer15 = List[U8].WithCapacity(16)
+	badVer15.AppendSlice(validWire.AsSlice()[0..16])
+	badVer15[2] = 0xF0u8 | FLAG_DATA
+	match DecodeFrameHeader(badVer15.AsSlice()) {
+		.Ok(_) => t.Fail("expected InvalidFrame for version=15")
+		.Err(e) => t.Assert(e.kind == .InvalidFrame)
+	}
+
+	// FEC total shard overflow (d + p > 255) on raw wire.
+	let badFecSum = List[U8].WithCapacity(16)
+	badFecSum.AppendSlice(validWire.AsSlice()[0..16])
+	badFecSum[11] = 0u8
+	badFecSum[12] = 200u8
+	badFecSum[13] = 100u8
+	match DecodeFrameHeader(badFecSum.AsSlice()) {
+		.Ok(_) => t.Fail("expected InvalidFrame for fecData+fecParity > 255")
+		.Err(e) => t.Assert(e.kind == .InvalidFrame)
+	}
+
+	// Encrypted frame truncation across all lengths 0..31 plus trailing byte.
+	let pair = t.AssertOk(NewCipherPair(101u8, 102u8, "trunc-salt".Bytes()))
+	var cA = pair.a
+	var cB = pair.b
+	let enc = List[U8].WithCapacity(64)
+	_ = t.AssertOk(cA.SealFrameInto(enc, FrameHeader.Data(3u16, 0u32, 0u16), "payload-12345678".Bytes()))
+	let plain = List[U8].WithCapacity(64)
+	cut = 0
+	for cut < enc.Len() {
+		plain.Clear()
+		match cB.OpenFrameInto(enc.AsSlice()[0..cut], plain) {
+			.Ok(_) => t.Fail("expected error on truncated encrypted frame len=" + cut.ToString())
+			.Err(e) => t.Assert(e.kind == .InvalidFrame)
+		}
+		cut += 1
+	}
+	let withExtra = List[U8].WithCapacity(enc.Len() + 1)
+	withExtra.AppendSlice(enc.AsSlice())
+	withExtra.Push(0xFFu8)
+	plain.Clear()
+	match cB.OpenFrameInto(withExtra.AsSlice(), plain) {
+		.Ok(_) => t.Fail("expected InvalidFrame on trailing byte in encrypted frame")
+		.Err(e) => t.Assert(e.kind == .InvalidFrame)
+	}
+	// Original frame still opens after all failed corrupt/truncated attempts.
+	plain.Clear()
+	_ = t.AssertOk(cB.OpenFrameInto(enc.AsSlice(), plain))
+	t.Equal(String.FromBytes(plain.AsSlice()), "payload-12345678")
+	cA.Zeroize()
+	cB.Zeroize()
+}
+
+@Test
+pub fun TestSecOversizeFrameStunAndFecRejections(t: ^testing.Test) {
+	// Raw wire payloadLen = 16385 and 65535 must fail with LimitExceeded.
+	let overRaw = List[U8].WithCapacity(16)
+	_ = t.AssertOk(EncodeFrameHeaderInto(overRaw, FrameHeader.Data(1u16, 1u32, 0u16)))
+	WriteU16BE(overRaw, 14, (MAX_FRAME_PAYLOAD + 1) as U16)
+	match DecodeFrameHeader(overRaw.AsSlice()) {
+		.Ok(_) => t.Fail("expected LimitExceeded for payloadLen=16385")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+	}
+	WriteU16BE(overRaw, 14, 0xFFFFu16)
+	match DecodeFrameHeader(overRaw.AsSlice()) {
+		.Ok(_) => t.Fail("expected LimitExceeded for payloadLen=65535")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+	}
+
+	// STUN oversize SOFTWARE (>512B), oversize cookie (>128B), and misaligned/corrupted attrs.
+	let txn = SecTxn(0x41u8)
+	var bigSoft = ""
+	var i: I64 = 0
+	for i < 52 {
+		bigSoft = bigSoft + "0123456789"
+		i += 1
+	}
+	let out: List[U8] = []
+	match EncodeStunInto(out, StunMessage.BindingRequest(txn, bigSoft, "".Bytes())) {
+		.Ok(_) => t.Fail("expected LimitExceeded for SOFTWARE > 512B")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+	}
+	let bigCookie = SecPayload(129, 3)
+	out.Clear()
+	match EncodeStunInto(out, StunMessage.BindingRequest(txn, "ok", bigCookie.AsSlice())) {
+		.Ok(_) => t.Fail("expected LimitExceeded for cookie > 128B")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+	}
+
+	// Craft STUN packets with misaligned msgLen, bad attr family, truncated attr, non-final FINGERPRINT.
+	let validStun = List[U8].WithCapacity(96)
+	let mapped = XorMappedAddress.V4(198u8, 51u8, 100u8, 10u8, 4500u16)
+	_ = t.AssertOk(EncodeStunInto(validStun, StunMessage.BindingSuccess(txn, mapped, "s")))
+
+	// Non-4-byte-aligned STUN length header.
+	let badAlign = List[U8].WithCapacity(validStun.Len())
+	badAlign.AppendSlice(validStun.AsSlice())
+	WriteU16BE(badAlign, 2, (badAlign.Len() - STUN_HEADER_LEN - 1) as U16)
+	match DecodeStun(badAlign.AsSlice()) {
+		.Ok(_) => t.Fail("expected StunError on misaligned msgLen")
+		.Err(e) => t.Assert(e.kind == .StunError)
+	}
+
+	// Unsupported XOR-MAPPED-ADDRESS family (0x09).
+	var noFp = StunMessage.BindingSuccess(txn, mapped, "")
+	noFp.hasFingerprint = false
+	let badFam = List[U8].WithCapacity(48)
+	_ = t.AssertOk(EncodeStunInto(badFam, noFp))
+	badFam[STUN_HEADER_LEN + 5] = 0x09u8
+	match DecodeStun(badFam.AsSlice()) {
+		.Ok(_) => t.Fail("expected StunError on unsupported XOR-MAPPED-ADDRESS family")
+		.Err(e) => t.Assert(e.kind == .StunError)
+	}
+
+	// Truncated STUN attribute body where declared attrLen exceeds remaining bytes.
+	let badAttrLen = List[U8].WithCapacity(48)
+	badAttrLen.AppendSlice(badFam.AsSlice())
+	WriteU16BE(badAttrLen, STUN_HEADER_LEN + 2, 100u16)
+	match DecodeStun(badAttrLen.AsSlice()) {
+		.Ok(_) => t.Fail("expected StunError on truncated STUN attribute body")
+		.Err(e) => t.Assert(e.kind == .StunError)
+	}
+
+	// FEC receiver rejects truncated/garbage packets and conflicting group metadata.
+	var fecRecv = t.AssertOk(FecReceiver.New(8))
+	let garbage = SecPayload(6, 7)
+	match fecRecv.PushPacket(garbage.AsSlice()) {
+		.Ok(_) => t.Fail("expected FecError on garbage FEC packet")
+		.Err(e) => t.Assert(e.kind == .FecError)
+	}
+	var sA = t.AssertOk(FecSender.New(FecConfig{ dataShards: 3; parityShards: 2; maxActiveGroups: 8 }))
+	var sB = t.AssertOk(FecSender.New(FecConfig{ dataShards: 4; parityShards: 2; maxActiveGroups: 8 }))
+	let d0 = SecPayload(32, 1)
+	let d1 = SecPayload(32, 2)
+	let d2 = SecPayload(32, 3)
+	let d3 = SecPayload(32, 4)
+	let pktsA = t.AssertOk(sA.EncodeGroup([d0.AsSlice(), d1.AsSlice(), d2.AsSlice()].AsSlice()))
+	let pktsB = t.AssertOk(sB.EncodeGroup([d0.AsSlice(), d1.AsSlice(), d2.AsSlice(), d3.AsSlice()].AsSlice()))
+	// Both have groupId == 1, but different totalData (3 vs 4) -> must reject metadata conflict!
+	_ = t.AssertOk(fecRecv.PushPacket(pktsA[0].wire.AsSlice()))
+	match fecRecv.PushPacket(pktsB[1].wire.AsSlice()) {
+		.Ok(_) => t.Fail("expected FecError on conflicting FEC group metadata")
+		.Err(e) => t.Assert(e.kind == .FecError)
+	}
+}
+
+@Test
+pub fun TestSecAuthTokenAndSessionHijackRejection(t: ^testing.Test) {
+	let salt = "hijack-salt-v1".Bytes()
+	let pair = t.AssertOk(NewCipherPair(11u8, 12u8, salt))
+	var cA = pair.a
+	var cB = pair.b
+
+	// Attacker with different keypair, wrong salt, or flipped role cannot inject or decrypt.
+	let kpAttacker = KeyPair.FromSeed(SecSeed(99u8))
+	let kpB = KeyPair.FromSeed(SecSeed(12u8))
+	let kpA = KeyPair.FromSeed(SecSeed(11u8))
+	let kWrongPeer = t.AssertOk(DeriveSessionKeys(kpAttacker.secret, kpB.public, true, salt))
+	var cWrongPeer = t.AssertOk(LinkCipher.New(kWrongPeer))
+	let kWrongSalt = t.AssertOk(DeriveSessionKeys(kpA.secret, kpB.public, true, "hijack-salt-v2".Bytes()))
+	var cWrongSalt = t.AssertOk(LinkCipher.New(kWrongSalt))
+	let kFlipped = t.AssertOk(DeriveSessionKeys(kpA.secret, kpB.public, false, salt))
+	var cFlipped = t.AssertOk(LinkCipher.New(kFlipped))
+
+	let forged = List[U8].WithCapacity(128)
+	let plain = List[U8].WithCapacity(128)
+
+	_ = t.AssertOk(cWrongPeer.SealFrameInto(forged, FrameHeader.Data(1u16, 0u32, 0u16), "hijack-peer".Bytes()))
+	match cB.OpenFrameInto(forged.AsSlice(), plain) {
+		.Ok(_) => t.Fail("expected AuthFailed from wrong peer key")
+		.Err(e) => t.Assert(e.kind == .AuthFailed)
+	}
+
+	forged.Clear()
+	_ = t.AssertOk(cWrongSalt.SealFrameInto(forged, FrameHeader.Data(1u16, 0u32, 0u16), "hijack-salt".Bytes()))
+	match cB.OpenFrameInto(forged.AsSlice(), plain) {
+		.Ok(_) => t.Fail("expected AuthFailed from wrong salt")
+		.Err(e) => t.Assert(e.kind == .AuthFailed)
+	}
+
+	forged.Clear()
+	_ = t.AssertOk(cFlipped.SealFrameInto(forged, FrameHeader.Data(1u16, 0u32, 0u16), "hijack-role".Bytes()))
+	match cB.OpenFrameInto(forged.AsSlice(), plain) {
+		.Ok(_) => t.Fail("expected AuthFailed from flipped initiator/responder role")
+		.Err(e) => t.Assert(e.kind == .AuthFailed)
+	}
+
+	// Tampering any AAD header byte (flags, streamId, seq, fecGroup) or tag fails auth
+	// without advancing ReplayWindow.
+	let legit = List[U8].WithCapacity(128)
+	_ = t.AssertOk(cA.SealFrameInto(legit, FrameHeader.Data(5u16, 0u32, 0u16), "authentic-data".Bytes()))
+	let tamperOffsets: List[I64] = [2, 3, 4, 8, 10, legit.Len() - 1]
+	var ti: I64 = 0
+	for ti < tamperOffsets.Len() {
+		let copy = List[U8].WithCapacity(legit.Len())
+		copy.AppendSlice(legit.AsSlice())
+		let off = tamperOffsets[ti]
+		copy[off] = copy[off] ^ 0x04u8
+		plain.Clear()
+		match cB.OpenFrameInto(copy.AsSlice(), plain) {
+			.Ok(_) => t.Fail("expected rejection for tampered offset=" + off.ToString())
+			.Err(e) => t.Assert(e.kind == .AuthFailed || e.kind == .InvalidFrame)
+		}
+		ti += 1
+	}
+
+	// Authentic frame still decrypts cleanly, then replay is rejected.
+	plain.Clear()
+	_ = t.AssertOk(cB.OpenFrameInto(legit.AsSlice(), plain))
+	t.Equal(String.FromBytes(plain.AsSlice()), "authentic-data")
+	plain.Clear()
+	match cB.OpenFrameInto(legit.AsSlice(), plain) {
+		.Ok(_) => t.Fail("expected ReplayDetected on duplicate")
+		.Err(e) => t.Assert(e.kind == .ReplayDetected)
+	}
+
+	// ICE-lite ignores STUN responses with mismatched transaction ID or Binding Error.
+	var agent = IceLiteAgent.New(2)
+	let realTxn = SecTxn(0x11u8)
+	let hijackTxn = SecTxn(0x22u8)
+	agent.AddCandidate(.Host, "192.0.2.5:5000", 100u16, realTxn)
+	_ = t.AssertOk(agent.StartChecks("lin-link", "".Bytes()))
+
+	let hijackWire = List[U8].WithCapacity(96)
+	_ = t.AssertOk(EncodeStunInto(
+		hijackWire,
+		StunMessage.BindingSuccess(hijackTxn, XorMappedAddress.V4(198u8, 51u8, 100u8, 9u8, 9999u16), "evil"),
+	))
+	let stAfterHijack = t.AssertOk(agent.OnStunResponse(hijackWire.AsSlice()))
+	t.Assert(stAfterHijack == .Checking, "mismatched txnId must not connect agent")
+	t.Equal(agent.SelectedEndpoint(), "")
+
+	let errWire = List[U8].WithCapacity(96)
+	_ = t.AssertOk(EncodeStunInto(errWire, StunMessage{
+		msgType: STUN_BINDING_ERROR
+		txnId: realTxn
+		xorMapped: .None
+		software: "stun-err"
+		cookie: []
+		errorCode: 401
+		hasFingerprint: true
+	}))
+	let stAfterErr = t.AssertOk(agent.OnStunResponse(errWire.AsSlice()))
+	t.Assert(stAfterErr == .Checking, "BindingError must not connect agent")
+
+	cA.Zeroize()
+	cB.Zeroize()
+	cWrongPeer.Zeroize()
+	cWrongSalt.Zeroize()
+	cFlipped.Zeroize()
+}
+
+@Test
+pub fun TestSecHalfCloseAbruptDisconnectAndDeadlines(t: ^testing.Test) {
+	// 1. Half-close & abrupt disconnect on MuxSession: closing one stream never breaks siblings;
+	// abrupt Zeroize immediately fails closed on both send and receive and wipes queued frames.
+	let pair = t.AssertOk(NewCipherPair(51u8, 52u8, "halfclose-salt".Bytes()))
+	let muxA = t.AssertOk(MuxSession.NewWithMaxStreams(pair.a, 16, 4, 8))
+	let muxB = t.AssertOk(MuxSession.NewWithMaxStreams(pair.b, 16, 4, 8))
+	muxA.OpenStream(1u16)
+	muxA.OpenStream(2u16)
+	muxB.OpenStream(1u16)
+	muxB.OpenStream(2u16)
+
+	let w1 = List[U8].WithCapacity(128)
+	let w2 = List[U8].WithCapacity(128)
+	_ = t.AssertOk(muxA.SendStreamFrame(1u16, "s1-before-close".Bytes(), w1))
+	_ = t.AssertOk(muxA.SendStreamFrame(2u16, "s2-alive-1".Bytes(), w2))
+	// Half-close stream 1 on sender while stream 2 stays active.
+	muxA.CloseStream(1u16)
+	let wFail: List[U8] = []
+	match muxA.SendStreamFrame(1u16, "s1-after-close".Bytes(), wFail) {
+		.Ok(_) => t.Fail("expected StreamClosed on half-closed stream 1")
+		.Err(e) => t.Assert(e.kind == .StreamClosed)
+	}
+	// In-flight frame on stream 1 and ongoing traffic on stream 2 still deliver cleanly.
+	t.Equal(t.AssertOk(muxB.ReceiveWireFrame(w1.AsSlice())) as I64, 1)
+	t.Equal(t.AssertOk(muxB.ReceiveWireFrame(w2.AsSlice())) as I64, 2)
+	let m1 = t.AssertSome(muxB.PopStreamMessage(1u16))
+	let m2 = t.AssertSome(muxB.PopStreamMessage(2u16))
+	t.Equal(String.FromBytes(m1.AsSlice()), "s1-before-close")
+	t.Equal(String.FromBytes(m2.AsSlice()), "s2-alive-1")
+
+	// Send another frame on stream 2, then abruptly disconnect muxB via Zeroize.
+	_ = t.AssertOk(muxA.SendStreamFrame(2u16, "s2-into-dead-peer".Bytes(), w2))
+	muxB.Zeroize()
+	match muxB.ReceiveWireFrame(w2.AsSlice()) {
+		.Ok(_) => t.Fail("expected Crypto error after abrupt peer Zeroize")
+		.Err(e) => t.Assert(e.kind == .Crypto)
+	}
+	match muxB.SendStreamFrame(2u16, "dead-send".Bytes(), wFail) {
+		.Ok(_) => t.Fail("expected error on dead muxB send")
+		.Err(e) => t.Assert(e.kind == .StreamClosed || e.kind == .Crypto)
+	}
+	muxA.Zeroize()
+
+	// 2. Anti-amplification cookie deadline / bucket expiration and clamping.
+	let secret = "cookie-deadline-secret-32bytes!!".Bytes()
+	let addr = "203.0.113.88:51820"
+	let cookie = IssueAntiAmplificationCookie(secret, addr, 200)
+	// Exact bucket ok, +2 ok with window=2, +3 expired, future bucket (nowBucket=199) rejected!
+	t.Assert(VerifyAntiAmplificationCookie(secret, addr, 200, 2, cookie.AsSlice()))
+	t.Assert(VerifyAntiAmplificationCookie(secret, addr, 202, 2, cookie.AsSlice()))
+	t.Assert(!VerifyAntiAmplificationCookie(secret, addr, 203, 2, cookie.AsSlice()))
+	t.Assert(!VerifyAntiAmplificationCookie(secret, addr, 199, 2, cookie.AsSlice()))
+	// Window clamped to max 4 even if caller passes 100.
+	t.Assert(VerifyAntiAmplificationCookie(secret, addr, 204, 100, cookie.AsSlice()))
+	t.Assert(!VerifyAntiAmplificationCookie(secret, addr, 205, 100, cookie.AsSlice()))
+	// Negative window clamped to 0 (only exact bucket valid).
+	t.Assert(VerifyAntiAmplificationCookie(secret, addr, 200, -5, cookie.AsSlice()))
+	t.Assert(!VerifyAntiAmplificationCookie(secret, addr, 201, -5, cookie.AsSlice()))
+	// 1-bit tampered cookie rejected.
+	let badCookie = List[U8].WithCapacity(16)
+	badCookie.AppendSlice(cookie.AsSlice())
+	badCookie[7] = badCookie[7] ^ 0x01u8
+	t.Assert(!VerifyAntiAmplificationCookie(secret, addr, 200, 2, badCookie.AsSlice()))
+
+	// 3. ICE-lite multi-tick deadline progression (maxDirectAttempts = 4).
+	var agent = IceLiteAgent.New(4)
+	agent.AddCandidate(.Host, "10.1.0.1:5000", 100u16, SecTxn(0x71u8))
+	agent.AddCandidate(.ServerReflexive, "198.51.100.2:5000", 50u16, SecTxn(0x72u8))
+	agent.AddCandidate(.Relay, "turn.backup:3478", 20u16, SecTxn(0x73u8))
+	let probes = t.AssertOk(agent.StartChecks("lin-link", cookie.AsSlice()))
+	t.Equal(probes.Len(), 2)
+	// attempts is now 1; ticks 1 and 2 must remain Checking (attempts 2, 3 < 4).
+	t.Assert(agent.OnDirectTimeoutTick() == .Checking)
+	t.Assert(agent.OnDirectTimeoutTick() == .Checking)
+	// Tick 3 reaches attempts == 4 -> transitions to ConnectedRelay and stays sticky.
+	t.Assert(agent.OnDirectTimeoutTick() == .ConnectedRelay)
+	t.Equal(agent.SelectedEndpoint(), "turn.backup:3478")
+	t.Assert(agent.OnDirectTimeoutTick() == .ConnectedRelay)
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+pub fun TestSecConcurrentMultiWorkerMuxRoundtripParity(t: ^testing.Test) {
+	// Part 1: 6 independent concurrent worker sessions doing multi-stream encrypted roundtrips
+	// + periodic corrupt-frame fault injection with byte-exact parity verification.
+	let workers: I64 = 6
+	let perWorker: I64 = 60
+	let okCount = box atomic.I64.New(0)
+	let faultRejected = box atomic.I64.New(0)
+	let errCount = box atomic.I64.New(0)
+	let done = Channel[Unit].New(workers)
+
+	var w: I64 = 1
+	for w <= workers {
+		let wid = w
+		let p = t.AssertOk(NewCipherPair((60 + wid * 2) as U8, (61 + wid * 2) as U8, ("ps-" + wid.ToString()).Bytes()))
+		let mA = t.AssertOk(MuxSession.NewWithMaxStreams(p.a, 256, 8, 16))
+		let mB = t.AssertOk(MuxSession.NewWithMaxStreams(p.b, 256, 8, 16))
+		var s: I64 = 1
+		for s <= 4 {
+			mA.OpenStream(s as U16)
+			mB.OpenStream(s as U16)
+			s += 1
+		}
+		_ = spawn {
+			let wire = List[U8].WithCapacity(1024)
+			var k: I64 = 0
+			for k < perWorker {
+				let sid = (k % 4 + 1) as U16
+				let pt = SecPayload(17 + (wid * 31 + k * 47) % 512, wid * 1000 + k)
+				match mA.SendStreamFrame(sid, pt.AsSlice(), wire) {
+					.Ok(_) => {
+						if k % 5 == 0 {
+							let bad = List[U8].WithCapacity(wire.Len())
+							bad.AppendSlice(wire.AsSlice())
+							bad[bad.Len() - 1] = bad[bad.Len() - 1] ^ 0xFFu8
+							match mB.ReceiveWireFrame(bad.AsSlice()) {
+								.Ok(_) => _ = errCount.FetchAdd(1)
+								.Err(_) => _ = faultRejected.FetchAdd(1)
+							}
+						}
+						match mB.ReceiveWireFrame(wire.AsSlice()) {
+							.Ok(gotSid) => if gotSid != sid {
+								_ = errCount.FetchAdd(1)
+							} else if let .Some(got) = mB.PopStreamMessage(sid) {
+								if SecBytesEq(got.AsSlice(), pt.AsSlice()) {
+									_ = okCount.FetchAdd(1)
+								} else {
+									_ = errCount.FetchAdd(1)
+								}
+							} else {
+								_ = errCount.FetchAdd(1)
+							}
+							.Err(_) => _ = errCount.FetchAdd(1)
+						}
+					}
+					.Err(_) => _ = errCount.FetchAdd(1)
+				}
+				k += 1
+			}
+			mA.Zeroize()
+			mB.Zeroize()
+			_ = done <- .()
+		}
+		w += 1
+	}
+
+	var joined: I64 = 0
+	for joined < workers {
+		_ = <-done
+		joined += 1
+	}
+
+	// Part 2: Shared MuxSession LinkLock contention across producer, receiver, and fault-injector.
+	let sp = t.AssertOk(NewCipherPair(81u8, 82u8, "shared-lock".Bytes()))
+	let sA = t.AssertOk(MuxSession.NewWithMaxStreams(sp.a, 256, 8, 16))
+	let sB = t.AssertOk(MuxSession.NewWithMaxStreams(sp.b, 256, 8, 16))
+	sA.OpenStream(1u16)
+	sA.OpenStream(2u16)
+	sB.OpenStream(1u16)
+	sB.OpenStream(2u16)
+	let wireCh = Channel[List[U8]].New(16)
+	let sDone = Channel[Unit].New(3)
+	let sRecv = box atomic.I64.New(0)
+	let sBad = box atomic.I64.New(0)
+
+	_ = spawn {
+		var i: I64 = 0
+		for i < 80 {
+			let sid = (i % 2 + 1) as U16
+			let buf = List[U8].WithCapacity(128)
+			let pt = SecPayload(32 + i % 64, 9000 + i)
+			if let .Ok(_) = sA.SendStreamFrame(sid, pt.AsSlice(), buf) {
+				_ = wireCh <- buf
+			} else {
+				_ = errCount.FetchAdd(1)
+			}
+			_ = sA.OnDeliveryStats(10, i % 2, 15_000 + i * 50)
+			i += 1
+		}
+		_ = sDone <- .()
+	}
+	_ = spawn {
+		let badPkt = SecPayload(48, 777)
+		var j: I64 = 0
+		for j < 40 {
+			match sB.ReceiveWireFrame(badPkt.AsSlice()) {
+				.Ok(_) => _ = errCount.FetchAdd(1)
+				.Err(_) => _ = sBad.FetchAdd(1)
+			}
+			j += 1
+		}
+		_ = sDone <- .()
+	}
+	_ = spawn {
+		var r: I64 = 0
+		for r < 80 {
+			match <-wireCh {
+				.Some(pkt) => match sB.ReceiveWireFrame(pkt.AsSlice()) {
+					.Ok(sid) => if let .Some(_) = sB.PopStreamMessage(sid) {
+						_ = sRecv.FetchAdd(1)
+					} else {
+						_ = errCount.FetchAdd(1)
+					}
+					.Err(_) => _ = errCount.FetchAdd(1)
+				}
+				.None => break
+			}
+			r += 1
+		}
+		_ = sDone <- .()
+	}
+	joined = 0
+	for joined < 3 {
+		_ = <-sDone
+		joined += 1
+	}
+
+	t.Equal(errCount.Load(), 0)
+	t.Equal(okCount.Load(), workers * perWorker)
+	t.Equal(faultRejected.Load(), workers * (perWorker / 5))
+	t.Equal(sRecv.Load(), 80)
+	t.Equal(sBad.Load(), 40)
+	sA.Zeroize()
+	sB.Zeroize()
+}
