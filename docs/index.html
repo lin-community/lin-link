@@ -1,0 +1,435 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>lin-link 0.1.5 · Pure-Lin Weak-Network Encrypted Tunnel &amp; Adaptive FEC Core for Lin Programming Language</title>
+  <meta name="description" content="lin-link 0.1.5 for the Lin Programming Language (Lin Lang): 100% pure-Lin (0 FFI, 0 unsafe) weak-network transport core with 16-byte aligned zero-copy framing, X25519 + HKDF-SHA256 + AES-256-GCM E2EE, @NoGC 64-bit ReplayWindow, adaptive RS/XOR FEC via erasure, RFC 5389 STUN/ICE-lite with stateless anti-amplification cookies, and HoL-free multi-stream MuxSession with AIMD congestion control.">
+  <link rel="canonical" href="https://lin-community.github.io/lin-link/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/lin-link/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/lin-link/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/lin-link/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="lin-link · Lin Programming Language">
+  <meta property="og:title" content="lin-link 0.1.5 · Pure-Lin Weak-Network Tunnel, Adaptive FEC &amp; STUN/ICE Core">
+  <meta property="og:description" content="Zero-FFI L3 link kernel for Lin Lang: 16B aligned framing, X25519 + AES-256-GCM (1.80 GB/s, 0 B/op), 11.6 ns @NoGC ReplayWindow, SIMD RS/XOR FEC, RFC 5389 STUN/ICE-lite, and HoL-free MuxSession.">
+  <meta property="og:url" content="https://lin-community.github.io/lin-link/">
+  <meta property="og:image" content="https://lin-community.github.io/lin-link/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:locale:alternate" content="zh_CN">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="lin-link 0.1.5 · Pure-Lin Weak-Network Tunnel &amp; Adaptive FEC Core">
+  <meta name="twitter:description" content="16B aligned framing, X25519 + AES-256-GCM, adaptive RS/XOR FEC, RFC 5389 STUN/ICE-lite, and HoL-free MuxSession for the Lin Programming Language.">
+  <meta name="twitter:image" content="https://lin-community.github.io/lin-link/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareSourceCode",
+    "name": "lin-link",
+    "alternateName": "lin-link for Lin Programming Language",
+    "programmingLanguage": "Lin",
+    "runtimePlatform": "Lin >= 0.22.0 (Linux, macOS, Windows, wasm32-wasi)",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.1.5",
+    "codeRepository": "https://github.com/lin-community/lin-link",
+    "url": "https://lin-community.github.io/lin-link/",
+    "description": "Pure-Lin weak-network transport core: 16B aligned zero-copy framing, X25519 + HKDF-SHA256 + AES-256-GCM E2EE with 64-bit ReplayWindow, adaptive RS/XOR FEC (via erasure), RFC 5389 STUN/ICE-lite with stateless anti-amplification cookies, and HoL-free multi-stream mux with AIMD congestion control."
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="assets/logo.svg">
+  <link rel="preload" href="assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const q = new URLSearchParams(location.search).get("theme");
+      let t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try { const s = localStorage.getItem("lin-doc-theme"); if (s === "light" || s === "dark") t = s; } catch {}
+      if (q === "light" || q === "dark") t = q;
+      root.dataset.theme = t;
+    })();
+  </script>
+  <link rel="stylesheet" href="index.css">
+</head>
+<body id="top">
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+  </svg>
+
+  <a class="skip" href="#simulator">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img src="assets/logo.svg" width="32" height="29" alt="">
+        <span class="brand-word">lin-link</span>
+        <span class="brand-ver">v0.1.5</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="#simulator">FEC Simulator</a>
+        <a href="#protocol">Crypto &amp; RFCs</a>
+        <a href="#wire-spec">Wire &amp; ICE</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="vs/wireguard-libp2p-quic/">vs WG / libp2p / QUIC</a>
+        <a href="guides/adaptive-fec-weak-net/">Guide</a>
+        <a href="llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="zh/" aria-label="Switch to Chinese">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>中文</span>
+        </a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="icon-btn" href="https://github.com/lin-community/lin-link" target="_blank" rel="noopener noreferrer" aria-label="GitHub">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon" aria-hidden="true"><use href="#i-menu"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <span class="eyebrow">Lin >= 0.22.0 · 100% Pure Lin · 0 FFI · 0 unsafe · Apache-2.0</span>
+          <h1>Weak-Network Encrypted Tunnel &amp; Adaptive FEC Core in Pure Lin.</h1>
+          <p class="hero-lead">
+            <code>lin-link 0.1.5</code> is a Sans-IO L3 transport kernel for the Lin Programming Language: 16-byte aligned zero-copy framing, X25519 + HKDF-SHA256 + AES-256-GCM with an <code>@NoGC</code> 64-bit <code>ReplayWindow</code>, adaptive RS/XOR FEC via <code>erasure</code>, RFC 5389 STUN/ICE-lite with stateless anti-amplification cookies, and HoL-free multi-stream <code>MuxSession</code>.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="guides/adaptive-fec-weak-net/">Adaptive FEC &amp; Weak-Net Guide</a>
+            <a class="btn btn-secondary" href="vs/wireguard-libp2p-quic/">Compare vs WireGuard / libp2p / QUIC</a>
+          </div>
+          <div class="stat-strip">
+            <div class="stat"><strong>1.80 GB/s</strong><span>16KB Seal+Open (8.5 us, 0 B)</span></div>
+            <div class="stat"><strong>11.6 ns</strong><span>@NoGC 64-bit ReplayWindow (0 B)</span></div>
+            <div class="stat"><strong>255.8 us</strong><span>RS(10,4) 4-lost recovery (38.2 MB/s)</span></div>
+            <div class="stat"><strong>1.9 us</strong><span>RFC 5389 STUN encode+decode</span></div>
+          </div>
+        </div>
+
+        <div class="code-card">
+          <div class="code-head">
+            <span>lin.toml + E2EE MuxSession quick start</span>
+            <button class="copy-btn" type="button" data-copy-target="heroCode">
+              <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <span>Copy</span>
+            </button>
+          </div>
+          <pre id="heroCode">[dependencies]
+"lin-community/lin-link" = "^0.1.5"
+
+// X25519 + HKDF-SHA256 + AES-256-GCM + HoL-free MuxSession
+var kpA = try lin_link.KeyPair.Generate()
+defer { kpA.Zeroize() }
+var keys = try lin_link.DeriveSessionKeys(
+	kpA.secret, remotePub, true, "session-salt".Bytes(),
+)
+let cipher = try lin_link.LinkCipher.New(keys)
+keys.Zeroize()
+let mux = try lin_link.MuxSession.New(cipher, 256, 8)
+defer { mux.Zeroize() }
+mux.OpenStream(1u16)
+let wire = List[U8].WithCapacity(1088)
+_ = try mux.SendStreamFrame(1u16, payload, wire)</pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="simulator">
+      <div class="container">
+        <div class="section-head">
+          <h2>Interactive Weak-Network Adaptive FEC &amp; Wire Frame Budget Simulator</h2>
+          <p>Explore how <code>lin-link 0.1.5</code> computes fixed 32-byte encryption overhead (<code>16B AAD header + 16B GCM tag</code>), maps packet loss into <code>AimdController</code> parity recommendations (<code>XOR</code> for <code>m=1</code>, SIMD <code>GF(2^8)</code> Cauchy RS for <code>m&gt;=2</code>), and configures STUN/ICE-lite fallback.</p>
+        </div>
+        <div class="sim-grid">
+          <div class="panel">
+            <div class="ctrl-group">
+              <div class="ctrl-label">
+                <span>Observed Packet Loss (AIMD Input)</span>
+                <span class="ctrl-val" id="simLossReadout">15.0% (150‰) → AIMD m=4</span>
+              </div>
+              <div class="seg-row" role="group" aria-label="Observed packet loss rate">
+                <button class="seg-btn" type="button" data-loss-permille="5" aria-pressed="false">0.5% Clean</button>
+                <button class="seg-btn" type="button" data-loss-permille="50" aria-pressed="false">5% Wi-Fi</button>
+                <button class="seg-btn" type="button" data-loss-permille="150" aria-pressed="true">15% 4G Weak</button>
+                <button class="seg-btn" type="button" data-loss-permille="250" aria-pressed="false">25% Lossy WAN</button>
+                <button class="seg-btn" type="button" data-loss-permille="350" aria-pressed="false">35% Satellite</button>
+              </div>
+            </div>
+
+            <div class="ctrl-group select-row">
+              <div>
+                <label class="ctrl-label" for="simDataShards"><span>Data Shards (k)</span></label>
+                <select class="field-select" id="simDataShards">
+                  <option value="4">k = 4 (low latency)</option>
+                  <option value="8">k = 8 (balanced)</option>
+                  <option value="10" selected>k = 10 (FecConfig.Default)</option>
+                  <option value="16">k = 16 (bulk stream)</option>
+                </select>
+              </div>
+              <div>
+                <label class="ctrl-label" for="simParityMode"><span>Parity Shards (m)</span></label>
+                <select class="field-select" id="simParityMode">
+                  <option value="auto" selected>Auto (AimdController)</option>
+                  <option value="1">m = 1 (XOR-FEC)</option>
+                  <option value="2">m = 2 (RS GF(2^8))</option>
+                  <option value="4">m = 4 (RS Default)</option>
+                  <option value="6">m = 6 (RS Heavy)</option>
+                  <option value="8">m = 8 (RS Extreme)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="ctrl-group">
+              <label class="ctrl-label" for="simPayload"><span>Frame Payload Size (MAX_FRAME_PAYLOAD = 16384 B)</span></label>
+              <select class="field-select" id="simPayload">
+                <option value="256">256 B (control / input telemetry)</option>
+                <option value="1024" selected>1024 B (BenchFrameSealOpen1KB)</option>
+                <option value="1200">1200 B (AIMD mssBytes / UDP MTU)</option>
+                <option value="4096">4096 B (media / bulk chunk)</option>
+                <option value="16384">16384 B (MAX_FRAME_PAYLOAD cap)</option>
+              </select>
+            </div>
+
+            <div class="ctrl-group">
+              <div class="ctrl-label"><span>NAT Traversal &amp; DoS Protection Mode</span></div>
+              <div class="seg-row" role="group" aria-label="ICE NAT mode">
+                <button class="seg-btn" type="button" data-ice-mode="direct" aria-pressed="true">Direct STUN + FINGERPRINT</button>
+                <button class="seg-btn" type="button" data-ice-mode="relay" aria-pressed="false">Anti-Amp Cookie + Relay Fallback</button>
+              </div>
+            </div>
+
+            <div class="wire-visual">
+              <div class="wire-bar" id="simWireBar"></div>
+              <div class="wire-meta" id="simWireMeta"></div>
+            </div>
+
+            <div class="sim-kpis">
+              <div class="sim-kpi"><span>Encrypted Wire Frame</span><strong id="kpiFrameBytes">1056 B</strong></div>
+              <div class="sim-kpi"><span>RS/XOR Drop Tolerance</span><strong id="kpiFecTol">4/14 (28.6%)</strong></div>
+              <div class="sim-kpi"><span>Active Erasure Codec</span><strong id="kpiFecCodec">Cauchy RS(10,4)</strong></div>
+              <div class="sim-kpi"><span>Single-Group Recovery</span><strong id="kpiCoverage" class="ok">Covered</strong></div>
+            </div>
+
+            <div class="cap-chips" id="simChips"></div>
+          </div>
+
+          <div class="code-card">
+            <div class="code-head">
+              <span id="simCodeTitle">lin_link_rs_10_4_direct.lin (v0.1.5)</span>
+              <button class="copy-btn" type="button" data-copy-target="simCode">
+                <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <span>Copy</span>
+              </button>
+            </div>
+            <pre id="simCode"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="protocol">
+      <div class="container">
+        <div class="section-head">
+          <h2>Cryptography, Framing &amp; RFC Compliance Matrix</h2>
+          <p>Every subsystem lives in an audited, pure-Lin module (<code>&lt;= 600 lines</code> per file, <code>0 FFI</code>, <code>0 unsafe</code>) designed for remote desktop (<code>lin-bastion</code>), weak-network live streaming (<code>iot-media-hub</code>), <code>p2p-sync</code>, and maritime/satellite telemetry.</p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Subsystem &amp; Source</th>
+                <th>Standard / Primitive</th>
+                <th>Hard Security &amp; Resource Invariants</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Wire Framing</strong><br><code>src/frame.lin</code> (172L)</td>
+                <td>Fixed 16B big-endian aligned header (<code>magic="LL"</code>, <code>v1</code>)</td>
+                <td>Strict <code>MAX_FRAME_PAYLOAD = 16384</code>, overflow-safe subtraction bounds, zero-copy <code>FrameView</code>, rejects trailing bytes &amp; invalid FEC shard sums (<code>d + p &gt; 255</code>).</td>
+              </tr>
+              <tr>
+                <td><strong>Key Agreement &amp; KDF</strong><br><code>src/crypto.lin</code> (337L)</td>
+                <td>RFC 7748 X25519 + RFC 5869 HKDF-SHA256</td>
+                <td>Constant-time rejection of all-zero public keys and low-order Curve25519 shared secrets; 72B OKM derives distinct TX/RX 256-bit keys and 4B nonce prefixes; wipes intermediates via <code>Zeroize()</code>.</td>
+              </tr>
+              <tr>
+                <td><strong>AEAD &amp; Anti-Replay</strong><br><code>src/crypto.lin</code> (337L)</td>
+                <td>NIST SP 800-38D AES-256-GCM + <code>@NoGC</code> 64-bit <code>ReplayWindow</code></td>
+                <td>Full 16B header authenticated as AAD; monotonic nonce <code>[prefix:4][seq:8 BE]</code> with <code>0xFFFFFFFF</code> exhaustion guard; replay checked before decrypt and committed ONLY after AEAD tag passes.</td>
+              </tr>
+              <tr>
+                <td><strong>Adaptive FEC</strong><br><code>src/fec_link.lin</code> (353L)</td>
+                <td><code>erasure</code> XOR-FEC (<code>m=1</code>) &amp; SIMD <code>GF(2^8)</code> Cauchy RS (<code>m&gt;=2</code>)</td>
+                <td><code>dataShards</code> in <code>[1, 32]</code>, <code>parityShards</code> in <code>[1, 16]</code>, bounded <code>maxActiveGroups</code> table with oldest eviction, O(1) completed-group deduplication ring, and deterministic <code>LossyChannelSim</code>.</td>
+              </tr>
+              <tr>
+                <td><strong>NAT Traversal &amp; DoS</strong><br><code>src/ice.lin</code> (592L)</td>
+                <td>RFC 5389 STUN + RFC 8445 ICE-lite + HMAC-SHA256 Cookie</td>
+                <td>IPv4/IPv6 <code>XOR-MAPPED-ADDRESS</code>, mandatory CRC32 <code>FINGERPRINT</code> (<code>0x5354554E</code>), <code>MAX_STUN_PACKET_BYTES = 2048</code>, constant-time 16B anti-amplification cookie, and automatic TURN relay fallback.</td>
+              </tr>
+              <tr>
+                <td><strong>Multi-Stream &amp; CC</strong><br><code>src/mux.lin</code> (352L)</td>
+                <td>HoL-free <code>MuxSession</code> + RFC 6298 RTT + Integer AIMD</td>
+                <td>Independent bounded queues per <code>streamId</code> (<code>DEFAULT_MAX_QUEUED_PER_STREAM = 256</code>, <code>DEFAULT_MAX_STREAMS = 1024</code>), <code>--race</code>-safe <code>LinkLock</code>, cwnd <code>4 KiB..4 MiB</code>, automatic parity scaling.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="wire-spec">
+      <div class="container">
+        <div class="section-head">
+          <h2>16-Byte Aligned Wire Header &amp; Sans-IO State Machines</h2>
+          <p>Every encrypted frame carries a deterministic 16-byte header authenticated in full as AES-256-GCM AAD, paired with Sans-IO ICE-lite probing and HoL-free stream demultiplexing.</p>
+        </div>
+
+        <div class="card" style="margin-bottom:18px">
+          <span class="card-badge">Wire Format · [header:16][ciphertext:N][tag:16]</span>
+          <h3>Fixed 16-Byte Big-Endian FrameHeader Layout (<code>src/frame.lin</code>)</h3>
+          <div class="byte-grid">
+            <div class="byte-cell span-2"><b>[0..2] magic</b><span>"LL" (0x4C 0x4C)</span></div>
+            <div class="byte-cell"><b>[2] ver|flags</b><span>v1 | D/F/A/K</span></div>
+            <div class="byte-cell span-2"><b>[3..5] streamId</b><span>U16 HoL-free ID</span></div>
+            <div class="byte-cell span-3"><b>[5..9] seq (4B)</b><span>U32 monotonic nonce</span></div>
+            <div class="byte-cell span-2"><b>[9..11] fecGroup</b><span>U16 shard group</span></div>
+            <div class="byte-cell"><b>[11] fecIdx</b><span>U8 shard idx</span></div>
+            <div class="byte-cell"><b>[12] fecData</b><span>U8 k (1..32)</span></div>
+            <div class="byte-cell"><b>[13] fecParity</b><span>U8 m (1..16)</span></div>
+            <div class="byte-cell span-3"><b>[14..16] payloadLen (2B)</b><span>U16 &lt;= 16384 B</span></div>
+          </div>
+          <p>Flags nibble: <code>FLAG_DATA (0x01)</code>, <code>FLAG_FEC_PARITY (0x02)</code>, <code>FLAG_ACK (0x04)</code>, <code>FLAG_KEY_UPDATE (0x08)</code>. Any modification to stream ID, flags, sequence number, or FEC metadata invalidates the 16-byte AES-256-GCM tag immediately without advancing <code>ReplayWindow</code>.</p>
+        </div>
+
+        <div class="card-grid-2">
+          <article class="card">
+            <span class="card-badge">Sans-IO NAT Traversal · src/ice.lin</span>
+            <h3>ICE-lite Connectivity &amp; Relay Fallback State Machine</h3>
+            <div class="state-flow">
+              <span class="state-node">Gathering</span>
+              <span class="state-arrow">→</span>
+              <span class="state-node">Checking</span>
+              <span class="state-arrow">→</span>
+              <span class="state-node direct">ConnectedDirect</span>
+              <span class="state-arrow">/</span>
+              <span class="state-node relay">ConnectedRelay</span>
+              <span class="state-arrow">/</span>
+              <span class="state-node">Failed</span>
+            </div>
+            <p><code>IceLiteAgent</code> sorts candidates by RFC 8445 priority (<code>Host &gt; ServerReflexive &gt; Relay</code>), emits STUN Binding Requests with CRC32 <code>FINGERPRINT</code> and optional stateless <code>NONCE</code> cookies, requires matching 12-byte <code>txnId</code> on response, and transitions automatically to <code>ConnectedRelay</code> once <code>maxDirectAttempts</code> timeouts expire.</p>
+          </article>
+
+          <article class="card">
+            <span class="card-badge">HoL-Free Multiplexer · src/mux.lin</span>
+            <h3>Per-Stream Queues &amp; AIMD Parity Escalation</h3>
+            <div class="state-flow">
+              <span class="state-node">&lt;=1% → m=1 (XOR)</span>
+              <span class="state-node">&lt;=8% → m=2</span>
+              <span class="state-node">&lt;=18% → m=4</span>
+              <span class="state-node relay">&lt;=28% → m=6</span>
+              <span class="state-node relay">&gt;28% → m=8</span>
+            </div>
+            <p>Each <code>streamId</code> owns an isolated bounded receive queue with lazy cursor compaction, preventing packet loss or slow consumers on video/bulk streams from stalling low-latency input or control streams. <code>OnDeliveryStats</code> computes RFC 6298 EWMA RTT and integer AIMD cwnd (halving down to <code>4 KiB</code> on loss, +<code>1200 B</code> per clean window up to <code>4 MiB</code>).</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="benchmarks">
+      <div class="container">
+        <div class="section-head">
+          <h2>Verified Benchmarks &amp; S-Tier Security Verification (v0.1.5)</h2>
+          <p>All numbers below are directly measured on <code>aarch64-macos</code> with <code>Lin 0.22.0</code> using <code>lin bench --opt speed --time 100ms --samples 3 .</code> from the <code>lin-link 0.1.5</code> README.</p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Benchmark (<code>v0.1.5</code>, <code>--opt speed</code>)</th>
+                <th class="num">Median</th>
+                <th class="num">Throughput</th>
+                <th class="num">B/op</th>
+                <th class="num">allocs/op</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>BenchFrameSealOpen1KB</code></td><td class="num">1.4 us</td><td class="num">695.6 MB/s</td><td class="num">0 B</td><td class="num">0</td></tr>
+              <tr><td><code>BenchFrameSealOpen16KB</code></td><td class="num">8.5 us</td><td class="num">1.80 GB/s</td><td class="num">0 B</td><td class="num">0</td></tr>
+              <tr><td><code>BenchFecGroup10_4Recover</code> (10×1KB, 4 lost)</td><td class="num">255.8 us</td><td class="num">38.2 MB/s</td><td class="num">30.3 KB</td><td class="num">62</td></tr>
+              <tr><td><code>BenchStunEncodeDecode</code></td><td class="num">1.9 us</td><td class="num">—</td><td class="num">124 B</td><td class="num">4</td></tr>
+              <tr><td><code>BenchReplayWindowCheck</code></td><td class="num">11.6 ns</td><td class="num">—</td><td class="num">0 B</td><td class="num">0</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout">
+          <strong>Test Suite &amp; CI Matrix (<code>v0.1.5</code>):</strong>
+          18 <code>@Test</code> cases across <code>src/lin_link_test.lin</code> (13) and <code>src/s_tier_security_test.lin</code> (5) verified on Linux (<code>ubuntu-latest</code>), Windows (<code>windows-latest</code>), and <code>wasm32-wasi</code> (<code>lin check --deny-warnings --target wasm32-wasi .</code>), including <code>--opt speed</code>, <code>--race</code> concurrency stress (6 concurrent worker sessions + shared <code>LinkLock</code> contention under fault injection), deterministic <code>LossyChannelSim</code> 15%–25% loss + burst + reorder + duplicate recovery, and strict pure-Lin CI enforcement (<code>0 FFI</code>, <code>0 unsafe</code>).
+        </div>
+        <div class="callout warn">
+          <strong>Honest Verification Boundary:</strong>
+          No 24-hour <code>x86_64-linux</code> soak or live wide-area WAN / carrier-grade symmetric-NAT soak has been run or published for <code>lin-link 0.1.5</code> yet. Current numbers reflect <code>aarch64-macos</code> microbenchmarks and deterministic in-memory fault-injection &amp; <code>--race</code> concurrency tests.
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <h4>lin-link v0.1.5</h4>
+          <p>Pure-Lin weak-network encrypted tunnel, adaptive RS/XOR FEC, RFC 5389 STUN/ICE-lite, and HoL-free multi-stream mux kernel for the Lin Programming Language.</p>
+        </div>
+        <div class="footer-col">
+          <h4>Documentation</h4>
+          <ul>
+            <li><a href="guides/adaptive-fec-weak-net/">Adaptive FEC &amp; Weak-Net Guide</a></li>
+            <li><a href="vs/wireguard-libp2p-quic/">vs WireGuard / libp2p / QUIC</a></li>
+            <li><a href="zh/">简体中文文档</a></li>
+            <li><a href="llms.txt">llms.txt (AI Reference)</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Lin Forest Ecosystem</h4>
+          <ul>
+            <li><a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove · Full-Stack Framework</a></li>
+            <li><a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor · HTTP Router &amp; Server</a></li>
+            <li><a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn · Encrypted Archive</a></li>
+            <li><a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin · Compiler</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Repository &amp; Deps</h4>
+          <ul>
+            <li><a href="https://github.com/lin-community/lin-link" target="_blank" rel="noopener noreferrer">lin-community/lin-link</a></li>
+            <li><a href="https://github.com/lin-community/erasure" target="_blank" rel="noopener noreferrer">lin-community/erasure (RS/XOR)</a></li>
+            <li><a href="https://github.com/lin-community/awesome-lin" target="_blank" rel="noopener noreferrer">awesome-lin Directory</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>Apache-2.0 License · Pure Lin &gt;= 0.22.0</span>
+        <span>Zero external CDNs · Self-hosted Inter Variable</span>
+      </div>
+    </div>
+  </footer>
+  <script src="index.js" defer></script>
+</body>
+</html>

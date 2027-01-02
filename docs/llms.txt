@@ -1,0 +1,60 @@
+# lin-link 0.1.5 — LLM & AI Agent Reference (Lin Programming Language)
+
+> Pure-Lin weak-network transport, end-to-end encryption, adaptive RS/XOR FEC, RFC 5389 STUN/ICE-lite NAT traversal, and HoL-free multi-stream multiplexer for Lin >= 0.22.0.
+
+## Package Metadata
+- Package: `lin-community/lin-link`
+- Version: `0.1.5`
+- Lin Toolchain: `>= 0.22.0`
+- License: `Apache-2.0`
+- Pure-Lin Boundary: `100% pure Lin` (0 FFI, 0 `unsafe`, 0 `std.ffi`/`core.ffi`/`@Extern`/`@Link` in non-test source)
+- Dependency: `lin-community/erasure >= 0.1.0`
+- Repository: `https://github.com/lin-community/lin-link`
+- Documentation: `https://lin-community.github.io/lin-link/`
+- Chinese Docs: `https://lin-community.github.io/lin-link/zh/`
+- Comparison (WireGuard / libp2p / QUIC): `https://lin-community.github.io/lin-link/vs/wireguard-libp2p-quic/`
+- Hands-On Guide (Adaptive FEC & Weak-Net): `https://lin-community.github.io/lin-link/guides/adaptive-fec-weak-net/`
+
+## Architecture & Source Modules (6 non-test files, all <= 600 lines)
+1. `src/frame.lin` (172L) — Fixed 16-byte aligned zero-copy framing:
+   - Wire layout: `[magic:2="LL"][ver_flags:1][streamId:2][seq:4][fecGroup:2][fecIdx:1][fecData:1][fecParity:1][payloadLen:2]`
+   - Constants: `FRAME_MAGIC_0 = b'L'`, `FRAME_MAGIC_1 = b'L'`, `FRAME_VERSION = 1u8`, `FRAME_HEADER_LEN = 16`, `AEAD_TAG_LEN = 16`, `MAX_FRAME_PAYLOAD = 16384`
+   - Flags: `FLAG_DATA = 0x01`, `FLAG_FEC_PARITY = 0x02`, `FLAG_ACK = 0x04`, `FLAG_KEY_UPDATE = 0x08`
+   - APIs: `FrameHeader.Data(streamId, seq, payloadLen)`, `FrameHeader.Validate()`, `EncodeFrameHeaderInto(dst, hdr)`, `DecodeFrameHeader(raw)`, `DecodeFrameView(raw)`
+2. `src/crypto.lin` (337L) — End-to-end session cryptography & anti-replay:
+   - X25519 ECDH rejecting all-zero public keys and low-order shared secrets in constant time
+   - HKDF-SHA256 (`info = "lin-link-v1-aead-keys"`, 72-byte OKM) deriving distinct directional 256-bit AES-GCM keys + 4-byte nonce prefixes
+   - Monotonic nonce `[noncePrefix:4][seq:8 BE]` with `0xFFFFFFFF` sequence exhaustion guard (forces rekey before wrap)
+   - Full 16-byte `FrameHeader` authenticated as AES-256-GCM AAD; explicit `Zeroize()` on `KeyPair`, `SessionKeys`, `LinkCipher`
+   - `@NoGC` 64-bit sliding `ReplayWindow` (`Check` before AEAD decryption, `Accept` committed ONLY after AEAD tag verification)
+   - APIs: `KeyPair.Generate()`, `KeyPair.FromSeed(seed)`, `KeyPair.Zeroize()`, `DeriveSessionKeys(localSecret, remotePublic, isInitiator, salt)`, `LinkCipher.New(keys)`, `LinkCipher.SealFrameInto(dst, hdrTemplate, plaintext)`, `LinkCipher.OpenFrameInto(wire, dstPlaintext)`, `LinkCipher.Zeroize()`, `ReplayWindow.New()`, `Check(seq)`, `Accept(seq)`, `MaxSeq()`
+3. `src/fec_link.lin` (353L) — Adaptive RS / XOR FEC & weak-network simulator:
+   - `FecConfig { dataShards: I64 = 10; parityShards: I64 = 4; maxActiveGroups: I64 = 64 }` (`dataShards` in `[1, 32]`, `parityShards` in `[1, 16]`, `maxActiveGroups` in `[1, 1024]`)
+   - `parityShards == 1` delegates to `erasure.XorFecEncode` / `XorFecRecover`; `parityShards >= 2` delegates to SIMD `GF(2^8)` Cauchy `erasure.RsPacketFecEncode` / `RsPacketFecRecover`
+   - Bounded receiver group table with oldest-group eviction and O(1) completed-group deduplication ring (`4 * maxActiveGroups`)
+   - Deterministic xorshift64 `LossyChannelSim.New(seed, lossPermille, reorderPermille, dupPermille)` and `TransmitBatch(inbound, maxDropsPerBatch)` verifying 100% lossless recovery under 15%–25% loss + burst drops + reordering + duplicates
+   - APIs: `FecSender.New(cfg)`, `SetParityShards(parity)`, `EncodeGroup(payloads)`, `FecReceiver.New(maxActiveGroups)`, `PushPacket(pkt)`, `RecoveredGroups()`, `DuplicatesDropped()`, `ActiveGroupCount()`
+4. `src/ice.lin` (592L) — RFC 5389 STUN, stateless anti-amplification cookie & Sans-IO ICE-lite:
+   - Constants: `STUN_MAGIC_COOKIE = 0x2112A442`, `STUN_HEADER_LEN = 20`, `STUN_FINGERPRINT_XOR = 0x5354554E`, `MAX_STUN_PACKET_BYTES = 2048`
+   - Supports Binding Request (`0x0001`), Success (`0x0101`), Error (`0x0111`), IPv4 & IPv6 `XOR-MAPPED-ADDRESS`, `SOFTWARE` (<=512B), `NONCE` cookie (<=128B), mandatory CRC32 `FINGERPRINT` verification
+   - Stateless 16-byte HMAC-SHA256 anti-amplification cookies (`IssueAntiAmplificationCookie`, constant-time `VerifyAntiAmplificationCookie` across bounded bucket window `<= 4`)
+   - Sans-IO `IceLiteAgent` (`Gathering -> Checking -> ConnectedDirect | ConnectedRelay | Failed`) with RFC 8445 `ComputeCandidatePriority` (`Host > ServerReflexive > Relay`, clamps `componentId == 0` to `1`) and automatic TURN relay fallback via `OnDirectTimeoutTick()`
+5. `src/mux.lin` (352L) — HoL-free multi-stream multiplexer & integer AIMD congestion control:
+   - Constants: `MIN_CWND_BYTES = 4096`, `INIT_CWND_BYTES = 32768`, `MAX_CWND_BYTES = 4_194_304`, `DEFAULT_MAX_QUEUED_PER_STREAM = 256`, `DEFAULT_MAX_STREAMS = 1024`
+   - Independent bounded per-`streamId` queues eliminating cross-stream head-of-line blocking; portable `LinkLock` (`--race` safe on threaded targets, zero-overhead no-op on single-threaded `wasm32-wasi`)
+   - RFC 6298 EWMA RTT smoothing + integer AIMD cwnd + automatic adaptive FEC parity schedule (`<=1% -> 1`, `<=8% -> 2`, `<=18% -> 4`, `<=28% -> 6`, `>28% -> 8`, clamped to `maxParity`)
+   - APIs: `MuxSession.New(cipher, maxQueuedPerStream, maxParity)`, `MuxSession.NewWithMaxStreams(...)`, `OpenStream(id)`, `CloseStream(id)`, `SendStreamFrame(id, payload, outWire)`, `ReceiveWireFrame(wire)`, `PopStreamMessage(id)`, `OnDeliveryStats(acked, lost, rttMicros)`, `Zeroize()`
+6. `src/types.lin` (160L) — Structured `LinkError` (`InvalidInput`, `InvalidFrame`, `LimitExceeded`, `Crypto`, `AuthFailed`, `ReplayDetected`, `FecError`, `StunError`, `StreamClosed`, `BufferFull`), big-endian helpers, and portable `LinkLock`.
+
+## Verified Benchmarks (`v0.1.5`)
+Command: `lin bench --opt speed --time 100ms --samples 3 .` (`Lin 0.22.0`, `aarch64-macos`):
+- `BenchFrameSealOpen1KB`: `1.4 us` median | `695.6 MB/s` | `0 B/op` | `0 allocs/op`
+- `BenchFrameSealOpen16KB`: `8.5 us` median | `1.80 GB/s` | `0 B/op` | `0 allocs/op`
+- `BenchFecGroup10_4Recover` (10x1KB, 4 lost): `255.8 us` median | `38.2 MB/s` | `30.3 KB/op` | `62 allocs/op`
+- `BenchStunEncodeDecode`: `1.9 us` median | `124 B/op` | `4 allocs/op`
+- `BenchReplayWindowCheck`: `11.6 ns` median | `0 B/op` | `0 allocs/op`
+
+## Verification & Honest Boundaries
+- 18 `@Test` functions across `src/lin_link_test.lin` (13) and `src/s_tier_security_test.lin` (5), covering truncation/corruption fuzz boundaries, oversize rejections, wrong-key/salt/role hijack rejection, half-close & abrupt `Zeroize()`, cookie/ICE deadlines, deterministic 15%–25% loss + burst + reorder + duplicate recovery, and 6-worker concurrent `--race` parity.
+- CI verifies `ubuntu-latest`, `windows-latest`, `wasm32-wasi` type-check, `--opt speed`, `--race`, and zero FFI / `unsafe` boundary.
+- Non-goals / Boundaries: `lin-link` is a pure-Lin Sans-IO L3 link & session protocol core (no kernel TUN/TAP driver, no OS socket event loop baked in, and no 24-hour `x86_64-linux` live-WAN soak published yet for `0.1.5`).

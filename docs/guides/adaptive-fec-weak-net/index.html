@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Adaptive FEC, X25519 E2EE &amp; STUN/ICE Weak-Network Guide · lin-link 0.1.5 for Lin Programming Language</title>
+  <meta name="description" content="Step-by-step Lin Programming Language (Lin Lang) guide to building encrypted weak-network links with lin-link 0.1.5: X25519 + HKDF-SHA256 + AES-256-GCM sessions, adaptive RS/XOR FEC over 15%-25% packet loss, RFC 5389 STUN/ICE-lite with anti-amplification cookies, and HoL-free MuxSession AIMD tuning.">
+  <link rel="canonical" href="https://lin-community.github.io/lin-link/guides/adaptive-fec-weak-net/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/lin-link/guides/adaptive-fec-weak-net/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/lin-link/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/lin-link/guides/adaptive-fec-weak-net/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="lin-link · Lin Programming Language">
+  <meta property="og:title" content="Adaptive FEC, X25519 E2EE &amp; STUN/ICE Guide · lin-link 0.1.5">
+  <meta property="og:description" content="Hands-on guide to X25519 + AES-256-GCM, adaptive RS/XOR FEC, RFC 5389 STUN/ICE-lite, and MuxSession AIMD tuning in lin-link 0.1.5.">
+  <meta property="og:url" content="https://lin-community.github.io/lin-link/guides/adaptive-fec-weak-net/">
+  <meta property="og:image" content="https://lin-community.github.io/lin-link/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Adaptive FEC, X25519 E2EE &amp; STUN/ICE Guide · lin-link 0.1.5">
+  <meta name="twitter:description" content="Hands-on Lin Lang weak-network transport tutorial for lin-link 0.1.5.">
+  <meta name="twitter:image" content="https://lin-community.github.io/lin-link/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "Adaptive FEC, X25519 E2EE & STUN/ICE Weak-Network Guide for lin-link 0.1.5",
+    "url": "https://lin-community.github.io/lin-link/guides/adaptive-fec-weak-net/",
+    "about": {
+      "@type": "SoftwareSourceCode",
+      "name": "lin-link",
+      "softwareVersion": "0.1.5",
+      "programmingLanguage": "Lin",
+      "codeRepository": "https://github.com/lin-community/lin-link"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/logo.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const q = new URLSearchParams(location.search).get("theme");
+      let t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try { const s = localStorage.getItem("lin-doc-theme"); if (s === "light" || s === "dark") t = s; } catch {}
+      if (q === "light" || q === "dark") t = q;
+      root.dataset.theme = t;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+  </svg>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img src="../../assets/logo.svg" width="32" height="29" alt="">
+        <span class="brand-word">lin-link</span>
+        <span class="brand-ver">v0.1.5</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../vs/wireguard-libp2p-quic/">vs WG / libp2p / QUIC</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="../../zh/">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>中文</span>
+        </a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon" aria-hidden="true"><use href="#i-menu"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <section class="sub-hero">
+    <div class="container">
+      <div class="breadcrumb">
+        <a href="../../">lin-link</a>
+        <span>/</span>
+        <span>Guides</span>
+        <span>/</span>
+        <span>Adaptive FEC &amp; Weak-Net</span>
+      </div>
+      <h1>Building a Weak-Network Encrypted Tunnel with lin-link 0.1.5</h1>
+      <p class="hero-lead">Four concrete steps using verified <code>lin-link 0.1.5</code> APIs: X25519 + AES-256-GCM sessions, adaptive RS/XOR FEC on 15%–25% lossy links, RFC 5389 STUN/ICE-lite NAT traversal, and HoL-free <code>MuxSession</code> tuning.</p>
+    </div>
+  </section>
+
+  <main class="section">
+    <div class="container prose">
+      <h2>Step 1 · Establish X25519 + HKDF-SHA256 + AES-256-GCM Session Keys</h2>
+      <p><code>DeriveSessionKeys</code> rejects all-zero public keys and low-order Curve25519 shared secrets in constant time, expands 72 bytes of HKDF-SHA256 OKM (<code>info = "lin-link-v1-aead-keys"</code>) into distinct directional TX/RX keys and 4-byte nonce prefixes, and wipes temporary secrets. Always call <code>Zeroize()</code> on <code>KeyPair</code>, <code>SessionKeys</code>, and <code>LinkCipher</code> once done.</p>
+      <div class="code-card">
+        <div class="code-head">
+          <span>step1_crypto.lin</span>
+          <button class="copy-btn" type="button" data-copy-target="g1">
+            <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+            <span>Copy</span>
+          </button>
+        </div>
+        <pre id="g1">import lin_link
+
+fun OpenEncryptedPair(salt: Slice[U8]) -> Unit ! lin_link.LinkError {
+	var kpInit = try lin_link.KeyPair.Generate()
+	var kpResp = try lin_link.KeyPair.Generate()
+	defer {
+		kpInit.Zeroize()
+		kpResp.Zeroize()
+	}
+
+	var kInit = try lin_link.DeriveSessionKeys(kpInit.secret, kpResp.public, true, salt)
+	var kResp = try lin_link.DeriveSessionKeys(kpResp.secret, kpInit.public, false, salt)
+	var cInit = try lin_link.LinkCipher.New(kInit)
+	var cResp = try lin_link.LinkCipher.New(kResp)
+	kInit.Zeroize()
+	kResp.Zeroize()
+	defer {
+		cInit.Zeroize()
+		cResp.Zeroize()
+	}
+
+	let wire = List[U8].WithCapacity(256)
+	let plain = List[U8].WithCapacity(256)
+	let hdr = lin_link.FrameHeader.Data(1u16, 0u32, 0u16)
+	_ = try cInit.SealFrameInto(wire, hdr, "telemetry-ping".Bytes())
+	let decodedHdr = try cResp.OpenFrameInto(wire.AsSlice(), plain)
+	_ = decodedHdr
+	.Ok(.())
+}</pre>
+      </div>
+
+      <h2>Step 2 · Adaptive RS / XOR FEC Over 15%–25% Packet Loss</h2>
+      <p><code>FecSender</code> delegates <code>parityShards == 1</code> to low-overhead <code>erasure.XorFecEncode</code> and <code>parityShards &gt;= 2</code> to SIMD <code>GF(2^8)</code> Cauchy Reed-Solomon (<code>erasure.RsPacketFecEncode</code>). On the receive side, <code>FecReceiver</code> bounds active groups to prevent OOM and ignores duplicates via an O(1) ring buffer. Validate your tuning deterministically with <code>LossyChannelSim</code>.</p>
+      <div class="code-card">
+        <div class="code-head">
+          <span>step2_adaptive_fec.lin</span>
+          <button class="copy-btn" type="button" data-copy-target="g2">
+            <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+            <span>Copy</span>
+          </button>
+        </div>
+        <pre id="g2">import lin_link
+
+fun RunLossyFecGroup(payloads: Slice[Slice[U8]]) -> Unit ! lin_link.LinkError {
+	// Default: 10 data shards + 4 RS parity shards (tolerates up to 4 lost shards / 28.6%)
+	var sender = try lin_link.FecSender.New(lin_link.FecConfig{
+		dataShards: 10
+		parityShards: 4
+		maxActiveGroups: 64
+	})
+	var receiver = try lin_link.FecReceiver.New(64)
+
+	let encoded = try sender.EncodeGroup(payloads)
+	let outbound = List[List[U8]].WithCapacity(encoded.Len())
+	var i: I64 = 0
+	for i < encoded.Len() {
+		outbound.Push(encoded[i].wire)
+		i += 1
+	}
+
+	// Deterministic 20% loss, 25% reorder, 10% duplicate simulation (max 4 drops per group)
+	var sim = lin_link.LossyChannelSim.New(42u64, 200, 250, 100)
+	let delivered = sim.TransmitBatch(outbound, 4)
+
+	i = 0
+	for i < delivered.Len() {
+		if let .Some(recovered) = try receiver.PushPacket(delivered[i].AsSlice()) {
+			_ = recovered // All 10 original payloads reconstructed losslessly
+		}
+		i += 1
+	}
+	.Ok(.())
+}</pre>
+      </div>
+
+      <h2>Step 3 · RFC 5389 STUN, Anti-Amplification Cookie &amp; ICE-lite Fallback</h2>
+      <p>Protect UDP responders against spoofed amplification traffic with 16-byte stateless HMAC-SHA256 cookies bound to <code>clientAddr</code> and time buckets (clamped to a maximum window of 4 buckets). Drive connectivity probing through the Sans-IO <code>IceLiteAgent</code>, which automatically falls back to <code>ConnectedRelay</code> if all direct probes time out.</p>
+      <div class="code-card">
+        <div class="code-head">
+          <span>step3_stun_ice.lin</span>
+          <button class="copy-btn" type="button" data-copy-target="g3">
+            <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+            <span>Copy</span>
+          </button>
+        </div>
+        <pre id="g3">import lin_link
+
+fun RunIceChecks(
+	secret: Slice[U8],
+	hostTxn: Array[U8, 12],
+	relayTxn: Array[U8, 12],
+) -> lin_link.IceState ! lin_link.LinkError {
+	// Issue &amp; verify stateless 16B anti-amplification cookie
+	let cookie = lin_link.IssueAntiAmplificationCookie(secret, "203.0.113.8:51820", 100)
+	let valid = lin_link.VerifyAntiAmplificationCookie(secret, "203.0.113.8:51820", 101, 2, cookie.AsSlice())
+	if !valid {
+		return .Err(lin_link.LinkError.New(.StunError, "invalid anti-amplification cookie"))
+	}
+
+	var agent = lin_link.IceLiteAgent.New(3)
+	agent.AddCandidate(.Host, "192.0.2.10:51820", 100u16, hostTxn)
+	agent.AddCandidate(.Relay, "turn.example:3478", 20u16, relayTxn)
+	let probes = try agent.StartChecks("lin-link/0.1.5", cookie.AsSlice())
+	_ = probes // Transmit each STUN Binding Request (includes CRC32 FINGERPRINT) over UDP
+
+	// On each direct probe timeout tick; falls back to ConnectedRelay after maxDirectAttempts
+	_ = agent.OnDirectTimeoutTick()
+	_ = agent.OnDirectTimeoutTick()
+	.Ok(agent.State())
+}</pre>
+      </div>
+
+      <h2>Step 4 · HoL-Free <code>MuxSession</code> &amp; AIMD Parity Tuning</h2>
+      <p>Separate interactive control streams (e.g., <code>streamId = 1</code>) from high-volume video/file streams (e.g., <code>streamId = 2</code>) using <code>MuxSession.NewWithMaxStreams</code>. Feed periodic delivery telemetry to <code>OnDeliveryStats</code> and update <code>FecSender.SetParityShards(snap.recommendedParity)</code> so FEC overhead drops to XOR (<code>m=1</code>) on clean networks and escalates up to RS(k, 8) under heavy loss.</p>
+      <div class="code-card">
+        <div class="code-head">
+          <span>step4_mux_aimd.lin</span>
+          <button class="copy-btn" type="button" data-copy-target="g4">
+            <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+            <span>Copy</span>
+          </button>
+        </div>
+        <pre id="g4">import lin_link
+
+fun TuneMuxAndFec(mux: lin_link.MuxSession, fecTx: ^lin_link.FecSender) -> Unit ! lin_link.LinkError {
+	// Stream 1 = interactive input, Stream 2 = media frames (isolated bounded queues)
+	mux.OpenStream(1u16)
+	mux.OpenStream(2u16)
+
+	// Feed delivery stats: 85 acked, 15 lost, 48 ms RTT -> updates srttMicros, cwndBytes, parity
+	let snap = mux.OnDeliveryStats(85, 15, 48_000)
+	try (*fecTx).SetParityShards(snap.recommendedParity)
+	.Ok(.())
+}</pre>
+      </div>
+
+      <div class="callout">
+        <strong>Local Verification Commands:</strong>
+        Run <code>lin fmt --check .</code>, <code>lin check --deny-warnings --include-tests .</code>, <code>lin test --no-cache --opt speed .</code>, and <code>lin test --no-cache --race .</code> to reproduce the full 18-test verification suite locally.
+      </div>
+
+      <div class="hero-actions" style="margin-top:8px">
+        <a class="btn btn-primary" href="../../#simulator">Open Interactive FEC &amp; Wire Simulator</a>
+        <a class="btn btn-secondary" href="../../vs/wireguard-libp2p-quic/">Compare vs WireGuard / libp2p / QUIC</a>
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-bottom" style="margin-top:0;padding-top:0;border-top:0">
+        <span>lin-link v0.1.5 · Apache-2.0 · Lin Programming Language</span>
+        <span><a href="../../">Home</a> · <a href="../../zh/">中文</a> · <a href="../../vs/wireguard-libp2p-quic/">vs WG/libp2p/QUIC</a> · <a href="../../llms.txt">llms.txt</a></span>
+      </div>
+    </div>
+  </footer>
+  <script src="../../index.js" defer></script>
+</body>
+</html>

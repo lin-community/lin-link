@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>lin-link 0.1.5 vs WireGuard, libp2p &amp; QUIC · Lin Programming Language</title>
+  <meta name="description" content="Honest technical comparison of lin-link 0.1.5 for the Lin Programming Language (Lin Lang) against WireGuard, libp2p, and QUIC (RFC 9000): Sans-IO pure-Lin link core, adaptive RS/XOR FEC on 15%-25% lossy networks, RFC 5389 STUN/ICE-lite, and when to choose each tool.">
+  <link rel="canonical" href="https://lin-community.github.io/lin-link/vs/wireguard-libp2p-quic/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/lin-link/vs/wireguard-libp2p-quic/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/lin-link/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/lin-link/vs/wireguard-libp2p-quic/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="lin-link · Lin Programming Language">
+  <meta property="og:title" content="lin-link 0.1.5 vs WireGuard, libp2p &amp; QUIC">
+  <meta property="og:description" content="Where a 100% pure-Lin Sans-IO weak-network tunnel with built-in adaptive RS/XOR FEC and STUN/ICE-lite fits alongside WireGuard, libp2p, and QUIC.">
+  <meta property="og:url" content="https://lin-community.github.io/lin-link/vs/wireguard-libp2p-quic/">
+  <meta property="og:image" content="https://lin-community.github.io/lin-link/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="lin-link 0.1.5 vs WireGuard, libp2p &amp; QUIC">
+  <meta name="twitter:description" content="Honest comparison of lin-link 0.1.5 for Lin Lang against WireGuard, libp2p, and QUIC.">
+  <meta name="twitter:image" content="https://lin-community.github.io/lin-link/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "lin-link 0.1.5 vs WireGuard, libp2p & QUIC",
+    "url": "https://lin-community.github.io/lin-link/vs/wireguard-libp2p-quic/",
+    "about": {
+      "@type": "SoftwareSourceCode",
+      "name": "lin-link",
+      "softwareVersion": "0.1.5",
+      "programmingLanguage": "Lin",
+      "codeRepository": "https://github.com/lin-community/lin-link"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/logo.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const q = new URLSearchParams(location.search).get("theme");
+      let t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try { const s = localStorage.getItem("lin-doc-theme"); if (s === "light" || s === "dark") t = s; } catch {}
+      if (q === "light" || q === "dark") t = q;
+      root.dataset.theme = t;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+  </svg>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img src="../../assets/logo.svg" width="32" height="29" alt="">
+        <span class="brand-word">lin-link</span>
+        <span class="brand-ver">v0.1.5</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../guides/adaptive-fec-weak-net/">FEC Guide</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="../../zh/">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>中文</span>
+        </a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon" aria-hidden="true"><use href="#i-menu"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <section class="sub-hero">
+    <div class="container">
+      <div class="breadcrumb">
+        <a href="../../">lin-link</a>
+        <span>/</span>
+        <span>vs WireGuard, libp2p &amp; QUIC</span>
+      </div>
+      <h1>lin-link 0.1.5 vs WireGuard, libp2p &amp; QUIC</h1>
+      <p class="hero-lead">An honest architectural comparison grounded in real <code>lin-link 0.1.5</code> capabilities — including what <code>lin-link</code> intentionally does <em>not</em> replace.</p>
+    </div>
+  </section>
+
+  <main class="section">
+    <div class="container prose">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Dimension</th>
+              <th>lin-link 0.1.5 (Lin)</th>
+              <th>WireGuard</th>
+              <th>libp2p</th>
+              <th>QUIC (RFC 9000)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Primary Layer</strong></td>
+              <td>Embeddable Sans-IO L3/session link core (library)</td>
+              <td>OS kernel / TUN IP-layer VPN interface</td>
+              <td>Full P2P networking &amp; DHT / pubsub / relay stack</td>
+              <td>General-purpose encrypted UDP stream transport</td>
+            </tr>
+            <tr>
+              <td><strong>Cryptography</strong></td>
+              <td>X25519 + HKDF-SHA256 + AES-256-GCM (16B AAD) + 64-bit <code>ReplayWindow</code></td>
+              <td>Noise_IKpsk2 (Curve25519, ChaCha20-Poly1305, BLAKE2s)</td>
+              <td>Pluggable (Noise / TLS 1.3)</td>
+              <td>TLS 1.3 (X25519 / AES-GCM / ChaCha20)</td>
+            </tr>
+            <tr>
+              <td><strong>Built-in Adaptive FEC</strong></td>
+              <td><strong>Yes</strong> — XOR (<code>m=1</code>) + SIMD <code>GF(2^8)</code> Cauchy RS (<code>m=2..16</code>), AIMD-driven</td>
+              <td>No (relies on outer/inner IP packet recovery)</td>
+              <td>No (delegates to TCP / QUIC / WebRTC)</td>
+              <td>Not in core RFC 9000 (uses ARQ retransmission; FEC is experimental)</td>
+            </tr>
+            <tr>
+              <td><strong>NAT Traversal</strong></td>
+              <td>Built-in RFC 5389 STUN + stateless HMAC cookie + Sans-IO ICE-lite w/ Relay fallback</td>
+              <td>External control plane needed (e.g., Tailscale / Headscale)</td>
+              <td>AutoNAT, DCUtR, Circuit Relay v2</td>
+              <td>Connection migration; requires external NAT hole-punching</td>
+            </tr>
+            <tr>
+              <td><strong>HoL Blocking</strong></td>
+              <td>Eliminated via independent per-<code>streamId</code> bounded queues</td>
+              <td>L3 packet tunnel (depends on inner TCP/UDP)</td>
+              <td>Stream mux dependent (yamux / QUIC)</td>
+              <td>Eliminated via independent QUIC streams</td>
+            </tr>
+            <tr>
+              <td><strong>Runtime / FFI</strong></td>
+              <td><strong>100% Pure Lin</strong>, 0 FFI, 0 <code>unsafe</code>, <code>wasm32-wasi</code> clean</td>
+              <td>Kernel module / userspace TUN (Go/Rust)</td>
+              <td>Large multi-module runtime (Go/Rust/JS)</td>
+              <td>Userspace UDP stack (Lin also has <code>lin-community/quic</code>)</td>
+            </tr>
+            <tr>
+              <td><strong>Production Maturity</strong></td>
+              <td>Early <code>0.1.5</code> (18 unit/S-tier tests, no 24h WAN soak yet)</td>
+              <td>Battle-tested Linux kernel mainline</td>
+              <td>Battle-tested across IPFS / Ethereum</td>
+              <td>IETF standard deployed across web &amp; HTTP/3</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2>Where <code>lin-link 0.1.5</code> Shines</h2>
+      <ul>
+        <li><strong>High-loss, high-RTT links (15%–25%+ packet loss):</strong> Standard ARQ-only transports (including plain QUIC or TCP-over-WireGuard) stall waiting for RTT-bound retransmissions under burst packet loss. <code>lin-link</code> pairs <code>erasure</code>'s SIMD <code>GF(2^8)</code> Cauchy RS coding directly with <code>AimdController</code> parity scaling so lost frames are reconstructed in a single group without an extra round trip (<code>255.8 us</code> for RS(10,4) 4-lost recovery on <code>aarch64-macos</code>).</li>
+        <li><strong>Zero-FFI, deterministic Sans-IO embedding:</strong> Applications like <code>lin-bastion</code>, <code>iot-media-hub</code>, <code>p2p-sync</code>, and WASM clients can embed framing, X25519/AES-256-GCM (<code>1.80 GB/s</code> at 16KB, <code>0 B/op</code>), anti-replay (<code>11.6 ns</code>), FEC, and ICE-lite without pulling C libraries, kernel drivers, or a fixed event loop.</li>
+        <li><strong>DoS-resistant UDP probing:</strong> Built-in constant-time HMAC-SHA256 anti-amplification cookies (<code>IssueAntiAmplificationCookie</code> / <code>VerifyAntiAmplificationCookie</code>) and mandatory RFC 5389 <code>FINGERPRINT</code> verification harden UDP endpoints against spoofed reflection traffic.</li>
+      </ul>
+
+      <h2>When to Choose Another Tool Instead</h2>
+      <ul>
+        <li><strong>Choose WireGuard</strong> when you need an OS-level L3 VPN routing arbitrary host IP traffic through a kernel TUN interface with mainline Linux performance and audited Noise_IKpsk2 roaming.</li>
+        <li><strong>Choose libp2p</strong> when you need peer discovery (Kademlia DHT), gossipsub pub/sub, multiaddr routing, and cross-ecosystem interoperability with IPFS or blockchain networks.</li>
+        <li><strong>Choose QUIC (or <code>lin-community/quic</code>)</strong> when you need standard IETF interoperability with browsers, HTTP/3 proxies, CDNs, or TLS 1.3 X.509 certificate chains.</li>
+      </ul>
+
+      <div class="hero-actions" style="margin-top:8px">
+        <a class="btn btn-primary" href="../../guides/adaptive-fec-weak-net/">Read the Adaptive FEC &amp; Weak-Net Guide</a>
+        <a class="btn btn-secondary" href="../../">Back to lin-link Overview</a>
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-bottom" style="margin-top:0;padding-top:0;border-top:0">
+        <span>lin-link v0.1.5 · Apache-2.0 · Lin Programming Language</span>
+        <span><a href="../../">Home</a> · <a href="../../zh/">中文</a> · <a href="../../guides/adaptive-fec-weak-net/">Guide</a> · <a href="../../llms.txt">llms.txt</a></span>
+      </div>
+    </div>
+  </footer>
+  <script src="../../index.js" defer></script>
+</body>
+</html>

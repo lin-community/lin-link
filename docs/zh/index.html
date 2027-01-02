@@ -1,0 +1,435 @@
+<!doctype html>
+<html lang="zh-CN" data-default-lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>lin-link 0.1.5 · Lin Programming Language 纯 Lin 弱网加密隧道与自适应 FEC 核心库</title>
+  <meta name="description" content="面向 Lin Programming Language（Lin Lang）的 lin-link 0.1.5：100% 纯 Lin（0 FFI、0 unsafe）弱网传输核心库，提供 16B 对齐零拷贝帧头、X25519 + HKDF-SHA256 + AES-256-GCM 端到端加密与 @NoGC 64 位防重放窗口、基于 erasure 的自适应 RS/XOR FEC、RFC 5389 STUN/ICE-lite 与无状态防放大 Cookie，以及无队头阻塞多路流复用与 AIMD 拥塞控制。">
+  <link rel="canonical" href="https://lin-community.github.io/lin-link/zh/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/lin-link/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/lin-link/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/lin-link/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="lin-link · Lin Programming Language">
+  <meta property="og:title" content="lin-link 0.1.5 · 纯 Lin 弱网加密隧道、自适应 FEC 与 STUN/ICE 核心">
+  <meta property="og:description" content="零 FFI 纯 Lin L3 链路核：16B 对齐帧头、X25519 + AES-256-GCM（1.80 GB/s，0 B/op）、11.6 ns @NoGC 防重放窗口、SIMD RS/XOR FEC、RFC 5389 STUN/ICE-lite 与无队头阻塞多路复用。">
+  <meta property="og:url" content="https://lin-community.github.io/lin-link/zh/">
+  <meta property="og:image" content="https://lin-community.github.io/lin-link/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:locale:alternate" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="lin-link 0.1.5 · 纯 Lin 弱网加密隧道与自适应 FEC 核心">
+  <meta name="twitter:description" content="面向 Lin Programming Language 的纯 Lin 16B 零拷贝帧头、X25519 + AES-256-GCM、自适应 RS/XOR FEC、RFC 5389 STUN/ICE-lite 与无队头阻塞多路复用。">
+  <meta name="twitter:image" content="https://lin-community.github.io/lin-link/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareSourceCode",
+    "name": "lin-link",
+    "alternateName": "lin-link 纯 Lin 弱网传输核心库 (Lin Programming Language)",
+    "programmingLanguage": "Lin",
+    "runtimePlatform": "Lin >= 0.22.0 (Linux, macOS, Windows, wasm32-wasi)",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.1.5",
+    "codeRepository": "https://github.com/lin-community/lin-link",
+    "url": "https://lin-community.github.io/lin-link/zh/",
+    "description": "纯 Lin 弱网打洞与加密传输核心库：16B 对齐零拷贝帧头、X25519 + AES-256-GCM 端到端加密与 64 位防重放窗口、基于 erasure 的自适应 RS/XOR FEC 抗丢包引擎、RFC 5389 STUN/ICE-lite 与无状态防放大 Cookie 以及无队头阻塞多路流复用与 AIMD 拥塞控制。"
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../assets/logo.svg">
+  <link rel="preload" href="../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const q = new URLSearchParams(location.search).get("theme");
+      let t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try { const s = localStorage.getItem("lin-doc-theme"); if (s === "light" || s === "dark") t = s; } catch {}
+      if (q === "light" || q === "dark") t = q;
+      root.dataset.theme = t;
+    })();
+  </script>
+  <link rel="stylesheet" href="../index.css">
+</head>
+<body id="top">
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+  </svg>
+
+  <a class="skip" href="#simulator">跳至正文</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img src="../assets/logo.svg" width="32" height="29" alt="">
+        <span class="brand-word">lin-link</span>
+        <span class="brand-ver">v0.1.5</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="主导航">
+        <a href="#simulator">FEC 模拟器</a>
+        <a href="#protocol">加密与 RFC</a>
+        <a href="#wire-spec">帧结构与 ICE</a>
+        <a href="#benchmarks">实测基准</a>
+        <a href="../vs/wireguard-libp2p-quic/">对比 WG/libp2p/QUIC</a>
+        <a href="../guides/adaptive-fec-weak-net/">实战指南</a>
+        <a href="../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="../" aria-label="Switch to English">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>EN</span>
+        </a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="切换明暗主题">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="icon-btn" href="https://github.com/lin-community/lin-link" target="_blank" rel="noopener noreferrer" aria-label="GitHub">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="展开菜单" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon" aria-hidden="true"><use href="#i-menu"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <span class="eyebrow">Lin &gt;= 0.22.0 · 100% 纯 Lin · 0 FFI · 0 unsafe · Apache-2.0</span>
+          <h1>纯 Lin 弱网打洞、端到端加密与自适应 FEC 传输核心。</h1>
+          <p class="hero-lead">
+            <code>lin-link 0.1.5</code> 是面向 Lin Programming Language 的 Sans-IO L3 链路核，服务于 <code>lin-bastion</code>（全端远控）、<code>iot-media-hub</code>（弱网直播连麦）、<code>p2p-sync</code> 与海洋卫星遥测：集成 16B 对齐零拷贝帧头、X25519 + HKDF-SHA256 + AES-256-GCM、<code>@NoGC</code> 64 位防重放窗口、自适应 RS/XOR FEC、RFC 5389 STUN/ICE-lite 与无队头阻塞多路复用。
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="../guides/adaptive-fec-weak-net/">弱网 FEC 与隧道实战指南</a>
+            <a class="btn btn-secondary" href="../vs/wireguard-libp2p-quic/">对比 WireGuard / libp2p / QUIC</a>
+          </div>
+          <div class="stat-strip">
+            <div class="stat"><strong>1.80 GB/s</strong><span>16KB 加解密封装（8.5 us，0 B）</span></div>
+            <div class="stat"><strong>11.6 ns</strong><span>@NoGC 64 位防重放窗口（0 B）</span></div>
+            <div class="stat"><strong>255.8 us</strong><span>RS(10,4) 丢 4 片恢复（38.2 MB/s）</span></div>
+            <div class="stat"><strong>1.9 us</strong><span>RFC 5389 STUN 编解码</span></div>
+          </div>
+        </div>
+
+        <div class="code-card">
+          <div class="code-head">
+            <span>lin.toml 与 E2EE MuxSession 快速上手</span>
+            <button class="copy-btn" type="button" data-copy-target="heroCode">
+              <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <span>复制</span>
+            </button>
+          </div>
+          <pre id="heroCode">[dependencies]
+"lin-community/lin-link" = "^0.1.5"
+
+// X25519 + HKDF-SHA256 + AES-256-GCM + 无队头阻塞 MuxSession
+var kpA = try lin_link.KeyPair.Generate()
+defer { kpA.Zeroize() }
+var keys = try lin_link.DeriveSessionKeys(
+	kpA.secret, remotePub, true, "session-salt".Bytes(),
+)
+let cipher = try lin_link.LinkCipher.New(keys)
+keys.Zeroize()
+let mux = try lin_link.MuxSession.New(cipher, 256, 8)
+defer { mux.Zeroize() }
+mux.OpenStream(1u16)
+let wire = List[U8].WithCapacity(1088)
+_ = try mux.SendStreamFrame(1u16, payload, wire)</pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="simulator">
+      <div class="container">
+        <div class="section-head">
+          <h2>交互式弱网自适应 FEC 与线缆帧开销模拟器</h2>
+          <p>切换丢包率、<code>RS(k, m)</code> 冗余配置、单帧负载与 STUN/ICE 模式，实时查看 <code>16B AAD 帧头 + 密文 + 16B 标签</code> 帧长占比、<code>AimdController</code> 冗余推荐、防重放与重协商保障及可复制的 <code>lin-link 0.1.5</code> 代码。</p>
+        </div>
+        <div class="sim-grid">
+          <div class="panel">
+            <div class="ctrl-group">
+              <div class="ctrl-label">
+                <span>观测丢包率（AIMD 输入）</span>
+                <span class="ctrl-val" id="simLossReadout">15.0% (150‰) → AIMD m=4</span>
+              </div>
+              <div class="seg-row" role="group" aria-label="丢包率预设">
+                <button class="seg-btn" type="button" data-loss-permille="5" aria-pressed="false">0.5% 优网</button>
+                <button class="seg-btn" type="button" data-loss-permille="50" aria-pressed="false">5% Wi-Fi</button>
+                <button class="seg-btn" type="button" data-loss-permille="150" aria-pressed="true">15% 弱 4G</button>
+                <button class="seg-btn" type="button" data-loss-permille="250" aria-pressed="false">25% 高丢包</button>
+                <button class="seg-btn" type="button" data-loss-permille="350" aria-pressed="false">35% 卫星/海事</button>
+              </div>
+            </div>
+
+            <div class="ctrl-group select-row">
+              <div>
+                <label class="ctrl-label" for="simDataShards"><span>数据分片 (k)</span></label>
+                <select class="field-select" id="simDataShards">
+                  <option value="4">k = 4（超低延迟）</option>
+                  <option value="8">k = 8（均衡）</option>
+                  <option value="10" selected>k = 10（FecConfig.Default）</option>
+                  <option value="16">k = 16（大流量批处理）</option>
+                </select>
+              </div>
+              <div>
+                <label class="ctrl-label" for="simParityMode"><span>冗余分片 (m)</span></label>
+                <select class="field-select" id="simParityMode">
+                  <option value="auto" selected>自动（AimdController）</option>
+                  <option value="1">m = 1（XOR-FEC 单冗余）</option>
+                  <option value="2">m = 2（RS GF(2^8)）</option>
+                  <option value="4">m = 4（RS 默认）</option>
+                  <option value="6">m = 6（RS 重度弱网）</option>
+                  <option value="8">m = 8（RS 极端弱网）</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="ctrl-group">
+              <label class="ctrl-label" for="simPayload"><span>单帧明文长度（上限 MAX_FRAME_PAYLOAD = 16384 B）</span></label>
+              <select class="field-select" id="simPayload">
+                <option value="256">256 B（控制 / 键鼠遥测）</option>
+                <option value="1024" selected>1024 B（BenchFrameSealOpen1KB）</option>
+                <option value="1200">1200 B（AIMD mssBytes / UDP MTU）</option>
+                <option value="4096">4096 B（媒体 / 分片传输）</option>
+                <option value="16384">16384 B（MAX_FRAME_PAYLOAD 上限）</option>
+              </select>
+            </div>
+
+            <div class="ctrl-group">
+              <div class="ctrl-label"><span>NAT 穿透与防放大策略</span></div>
+              <div class="seg-row" role="group" aria-label="ICE NAT 模式">
+                <button class="seg-btn" type="button" data-ice-mode="direct" aria-pressed="true">直连 STUN + FINGERPRINT</button>
+                <button class="seg-btn" type="button" data-ice-mode="relay" aria-pressed="false">防放大 Cookie + Relay 降级</button>
+              </div>
+            </div>
+
+            <div class="wire-visual">
+              <div class="wire-bar" id="simWireBar"></div>
+              <div class="wire-meta" id="simWireMeta"></div>
+            </div>
+
+            <div class="sim-kpis">
+              <div class="sim-kpi"><span>加密后单帧总长</span><strong id="kpiFrameBytes">1056 B</strong></div>
+              <div class="sim-kpi"><span>单组抗丢包容限</span><strong id="kpiFecTol">4/14 (28.6%)</strong></div>
+              <div class="sim-kpi"><span>底层纠删引擎</span><strong id="kpiFecCodec">Cauchy RS(10,4)</strong></div>
+              <div class="sim-kpi"><span>恢复覆盖状态</span><strong id="kpiCoverage" class="ok">可单组无损恢复</strong></div>
+            </div>
+
+            <div class="cap-chips" id="simChips"></div>
+          </div>
+
+          <div class="code-card">
+            <div class="code-head">
+              <span id="simCodeTitle">lin_link_rs_10_4_direct.lin (v0.1.5)</span>
+              <button class="copy-btn" type="button" data-copy-target="simCode">
+                <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <span>复制</span>
+              </button>
+            </div>
+            <pre id="simCode"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="protocol">
+      <div class="container">
+        <div class="section-head">
+          <h2>密码学、帧编解码与 RFC 协议矩阵</h2>
+          <p>全部 6 个生产源码文件均严格控制在 <code>&lt;= 600 行</code>、<code>0 FFI</code>、<code>0 unsafe</code>，可直接交叉编译至 Linux / macOS / Windows 与 <code>wasm32-wasi</code>。</p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>子系统与源码</th>
+                <th>协议标准 / 原语</th>
+                <th>安全边界与资源不变量</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>16B 零拷贝帧头</strong><br><code>src/frame.lin</code> (172L)</td>
+                <td>固定 16 字节大端帧头（<code>magic="LL"</code>，<code>v1</code>）</td>
+                <td>强制 <code>MAX_FRAME_PAYLOAD = 16384</code>、无溢出减法边界检查、零拷贝 <code>FrameView</code>，拦截尾随垃圾字节与非法 FEC 分片数（<code>d + p &gt; 255</code>）。</td>
+              </tr>
+              <tr>
+                <td><strong>密钥协商与派生</strong><br><code>src/crypto.lin</code> (337L)</td>
+                <td>RFC 7748 X25519 + RFC 5869 HKDF-SHA256</td>
+                <td>常数时间拦截全零公钥与低阶 Curve25519 共享点；72B OKM 派生独立双向 256 位密钥与 4B Nonce 前缀；中间态立即 <code>Zeroize()</code> 清零。</td>
+              </tr>
+              <tr>
+                <td><strong>AEAD 与防重放</strong><br><code>src/crypto.lin</code> (337L)</td>
+                <td>NIST SP 800-38D AES-256-GCM + <code>@NoGC</code> 64 位 <code>ReplayWindow</code></td>
+                <td>完整 16B 帧头进入 AAD 认证；单调 Nonce <code>[prefix:4][seq:8 BE]</code> 带 <code>0xFFFFFFFF</code> 耗尽保护；先验窗口后解密，仅在 AEAD 验签通过后推进窗口。</td>
+              </tr>
+              <tr>
+                <td><strong>自适应 FEC 引擎</strong><br><code>src/fec_link.lin</code> (353L)</td>
+                <td><code>erasure</code> XOR-FEC（<code>m=1</code>）与 SIMD <code>GF(2^8)</code> Cauchy RS（<code>m&gt;=2</code>）</td>
+                <td><code>dataShards ∈ [1, 32]</code>、<code>parityShards ∈ [1, 16]</code>，有界 <code>maxActiveGroups</code> 防 OOM 淘汰与 O(1) 去重环，内置确定性 <code>LossyChannelSim</code>。</td>
+              </tr>
+              <tr>
+                <td><strong>NAT 穿透与防放大</strong><br><code>src/ice.lin</code> (592L)</td>
+                <td>RFC 5389 STUN + RFC 8445 ICE-lite + HMAC-SHA256 Cookie</td>
+                <td>支持 IPv4/IPv6 <code>XOR-MAPPED-ADDRESS</code>、强制 CRC32 <code>FINGERPRINT</code>、<code>MAX_STUN_PACKET_BYTES = 2048</code>、常数时间 16B 无状态防放大 Cookie 与超时自动降级 TURN Relay。</td>
+              </tr>
+              <tr>
+                <td><strong>多路复用与拥塞</strong><br><code>src/mux.lin</code> (352L)</td>
+                <td>无队头阻塞 <code>MuxSession</code> + RFC 6298 RTT + 整数 AIMD</td>
+                <td>按 <code>streamId</code> 隔离有界队列（默认 <code>256</code> 条/流、<code>1024</code> 并发流），<code>--race</code> 安全 <code>LinkLock</code>，拥塞窗口 <code>4 KiB..4 MiB</code> 并动态驱动 FEC 冗余档位。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="wire-spec">
+      <div class="container">
+        <div class="section-head">
+          <h2>16B 对齐帧布局与 Sans-IO 状态机</h2>
+          <p>每个加密帧采用固定 16 字节大端帧头并整体纳入 AES-256-GCM AAD 认证，配合 Sans-IO 的 ICE-lite 连通性检查与多路复用调度。</p>
+        </div>
+
+        <div class="card" style="margin-bottom:18px">
+          <span class="card-badge">线缆格式 · [header:16][ciphertext:N][tag:16]</span>
+          <h3>固定 16 字节大端 FrameHeader 布局（<code>src/frame.lin</code>）</h3>
+          <div class="byte-grid">
+            <div class="byte-cell span-2"><b>[0..2] magic</b><span>"LL" (0x4C 0x4C)</span></div>
+            <div class="byte-cell"><b>[2] ver|flags</b><span>v1 | D/F/A/K</span></div>
+            <div class="byte-cell span-2"><b>[3..5] streamId</b><span>U16 独立流 ID</span></div>
+            <div class="byte-cell span-3"><b>[5..9] seq (4B)</b><span>U32 单调序号</span></div>
+            <div class="byte-cell span-2"><b>[9..11] fecGroup</b><span>U16 FEC 组号</span></div>
+            <div class="byte-cell"><b>[11] fecIdx</b><span>U8 分片序号</span></div>
+            <div class="byte-cell"><b>[12] fecData</b><span>U8 k (1..32)</span></div>
+            <div class="byte-cell"><b>[13] fecParity</b><span>U8 m (1..16)</span></div>
+            <div class="byte-cell span-3"><b>[14..16] payloadLen (2B)</b><span>U16 &lt;= 16384 B</span></div>
+          </div>
+          <p>标志位：<code>FLAG_DATA (0x01)</code>、<code>FLAG_FEC_PARITY (0x02)</code>、<code>FLAG_ACK (0x04)</code>、<code>FLAG_KEY_UPDATE (0x08)</code>。篡改任意帧头字节（如流号、序号或 FEC 元数据）都会直接触发 <code>AuthFailed</code>，绝不污染 <code>ReplayWindow</code>。</p>
+        </div>
+
+        <div class="card-grid-2">
+          <article class="card">
+            <span class="card-badge">Sans-IO NAT 穿透 · src/ice.lin</span>
+            <h3>ICE-lite 探测与 Relay 自动降级状态机</h3>
+            <div class="state-flow">
+              <span class="state-node">Gathering</span>
+              <span class="state-arrow">→</span>
+              <span class="state-node">Checking</span>
+              <span class="state-arrow">→</span>
+              <span class="state-node direct">ConnectedDirect</span>
+              <span class="state-arrow">/</span>
+              <span class="state-node relay">ConnectedRelay</span>
+              <span class="state-arrow">/</span>
+              <span class="state-node">Failed</span>
+            </div>
+            <p><code>IceLiteAgent</code> 按 RFC 8445 优先级（<code>Host &gt; ServerReflexive &gt; Relay</code>）发送带 CRC32 <code>FINGERPRINT</code> 与可选无状态 <code>NONCE</code> Cookie 的 STUN 探测；校验 12B <code>txnId</code> 后直连成功，若全部直连候选达到 <code>maxDirectAttempts</code> 超时则自动切换至 <code>ConnectedRelay</code>。</p>
+          </article>
+
+          <article class="card">
+            <span class="card-badge">无队头阻塞复用 · src/mux.lin</span>
+            <h3>流级队列隔离与 AIMD 冗余升降档</h3>
+            <div class="state-flow">
+              <span class="state-node">&lt;=1% → m=1 (XOR)</span>
+              <span class="state-node">&lt;=8% → m=2</span>
+              <span class="state-node">&lt;=18% → m=4</span>
+              <span class="state-node relay">&lt;=28% → m=6</span>
+              <span class="state-node relay">&gt;28% → m=8</span>
+            </div>
+            <p>每个 <code>streamId</code> 拥有独立有界接收队列与惰性压缩游标，视频或大文件流丢包反压绝不阻塞键鼠输入或信令控制流。<code>OnDeliveryStats</code> 以纯整数执行 RFC 6298 RTT 平滑与 AIMD 窗口调节（丢包减半至下限 <code>4 KiB</code>，无丢包每窗增 <code>1200 B</code> 至上限 <code>4 MiB</code>）。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="benchmarks">
+      <div class="container">
+        <div class="section-head">
+          <h2>实测基准与 S-Tier 安全验证（v0.1.5）</h2>
+          <p>以下数据全部来自 <code>lin-link 0.1.5</code> 仓库 README 实测记录（<code>Lin 0.22.0</code>，<code>aarch64-macos</code>，<code>lin bench --opt speed --time 100ms --samples 3 .</code>）。</p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>基准项（<code>v0.1.5</code>，<code>--opt speed</code>）</th>
+                <th class="num">中位数</th>
+                <th class="num">吞吐</th>
+                <th class="num">B/op</th>
+                <th class="num">allocs/op</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>BenchFrameSealOpen1KB</code></td><td class="num">1.4 us</td><td class="num">695.6 MB/s</td><td class="num">0 B</td><td class="num">0</td></tr>
+              <tr><td><code>BenchFrameSealOpen16KB</code></td><td class="num">8.5 us</td><td class="num">1.80 GB/s</td><td class="num">0 B</td><td class="num">0</td></tr>
+              <tr><td><code>BenchFecGroup10_4Recover</code>（10×1KB 丢 4 片）</td><td class="num">255.8 us</td><td class="num">38.2 MB/s</td><td class="num">30.3 KB</td><td class="num">62</td></tr>
+              <tr><td><code>BenchStunEncodeDecode</code></td><td class="num">1.9 us</td><td class="num">—</td><td class="num">124 B</td><td class="num">4</td></tr>
+              <tr><td><code>BenchReplayWindowCheck</code></td><td class="num">11.6 ns</td><td class="num">—</td><td class="num">0 B</td><td class="num">0</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout">
+          <strong>测试集与 CI 门禁（<code>v0.1.5</code>）：</strong>
+          共 18 个 <code>@Test</code> 用例（<code>src/lin_link_test.lin</code> 13 个 + <code>src/s_tier_security_test.lin</code> 5 个），覆盖 Linux、Windows 与 <code>wasm32-wasi</code> 交叉类型检查、<code>--opt speed</code>、<code>--race</code> 多工作线程并发争用与故障注入、确定性 <code>LossyChannelSim</code> 15%–25% 丢包+突发丢包+乱序+重复恢复，以及严格的 0 FFI / 0 <code>unsafe</code> 纯 Lin 边界检查。
+        </div>
+        <div class="callout warn">
+          <strong>坦诚验证边界说明：</strong>
+          <code>lin-link 0.1.5</code> 目前尚未执行或发布 24 小时 <code>x86_64-linux</code> 长稳压测或公网复杂对称型 NAT 实网压测；以上实测数据仅代表 <code>aarch64-macos</code> 微基准、确定性弱网模拟与 <code>--race</code> 并发安全测试结果。
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <h4>lin-link v0.1.5</h4>
+          <p>面向 Lin Programming Language 的纯 Lin 弱网加密隧道、自适应 RS/XOR FEC、RFC 5389 STUN/ICE-lite 与无队头阻塞多路复用核心库。</p>
+        </div>
+        <div class="footer-col">
+          <h4>文档导航</h4>
+          <ul>
+            <li><a href="../guides/adaptive-fec-weak-net/">自适应 FEC 与弱网实战指南</a></li>
+            <li><a href="../vs/wireguard-libp2p-quic/">对比 WireGuard / libp2p / QUIC</a></li>
+            <li><a href="../">English Documentation</a></li>
+            <li><a href="../llms.txt">llms.txt（AI 参考）</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Lin 森林生态</h4>
+          <ul>
+            <li><a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove · 全栈应用框架</a></li>
+            <li><a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor · HTTP 路由与服务</a></li>
+            <li><a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn · 加密归档格式</a></li>
+            <li><a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin · 编译器</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>代码仓库与依赖</h4>
+          <ul>
+            <li><a href="https://github.com/lin-community/lin-link" target="_blank" rel="noopener noreferrer">lin-community/lin-link</a></li>
+            <li><a href="https://github.com/lin-community/erasure" target="_blank" rel="noopener noreferrer">lin-community/erasure (RS/XOR)</a></li>
+            <li><a href="https://github.com/lin-community/awesome-lin" target="_blank" rel="noopener noreferrer">awesome-lin 生态目录</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>Apache-2.0 许可证 · 纯 Lin &gt;= 0.22.0</span>
+        <span>零外部 CDN · 本地自托管 Inter Variable</span>
+      </div>
+    </div>
+  </footer>
+  <script src="../index.js" defer></script>
+</body>
+</html>
